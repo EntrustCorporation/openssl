@@ -32,6 +32,7 @@
 #include "internal/ktls.h"
 #include "internal/to_hex.h"
 #include "internal/ssl_unwrap.h"
+#include "internal/usdt.h"
 #include "quic/quic_local.h"
 
 #ifndef OPENSSL_NO_SSLKEYLOG
@@ -617,11 +618,15 @@ int ossl_ssl_connection_reset(SSL *s)
 
     sc->error = 0;
     sc->hit = 0;
+    sc->ext.psk_deferred = 0;
     sc->shutdown = 0;
     sc->ext.early_data_suppressed = 0;
+    sc->ext.psk_unknown_identity = 0;
     sc->ext.early_exporter_ready = 0;
     SSL_SESSION_free(sc->ext.early_data_session);
     sc->ext.early_data_session = NULL;
+    SSL_SESSION_free(sc->ext.anti_replay_session);
+    sc->ext.anti_replay_session = NULL;
     sc->ext.tick_age_checked = 0;
     sc->ext.tick_age_ms = 0;
 
@@ -1613,6 +1618,8 @@ void ossl_ssl_connection_free(SSL *ssl)
         return;
     }
 
+    OSSL_USDT_release_context(s);
+
     if (s->d1 != NULL && s->rlayer.wrl != NULL)
         dtls1_clear_current_wrl_from_sent_buffer(s);
 
@@ -1642,6 +1649,7 @@ void ossl_ssl_connection_free(SSL *ssl)
     }
     SSL_SESSION_free(s->psksession);
     SSL_SESSION_free(s->ext.early_data_session);
+    SSL_SESSION_free(s->ext.anti_replay_session);
     OPENSSL_free(s->psksession_id);
 
     ssl_cert_free(s->cert);
@@ -2100,7 +2108,7 @@ void SSL_set_read_ahead(SSL *s, int yes)
 
     RECORD_LAYER_set_read_ahead(&sc->rlayer, yes);
 
-    *opts++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_READ_AHEAD,
+    *opts++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_read_ahead,
         &sc->rlayer.read_ahead);
     *opts = OSSL_PARAM_construct_end();
 
@@ -2252,6 +2260,15 @@ int ossl_ssl_copy_session_id(SSL *t, const SSL *f)
 
     ssl_cert_free(tsc->cert);
     tsc->cert = fsc->cert;
+
+    /*
+     * The ClientHello extensions collected so far are indexed by the custom
+     * extensions of the previous CERT.  Have them collected again before any
+     * custom extension is parsed.
+     */
+    if (tsc->clienthello != NULL)
+        tsc->clienthello->cert_replaced = 1;
+
     if (!SSL_set_session_id_context(t, fsc->sid_ctx, (int)fsc->sid_ctx_length)) {
         return 0;
     }
@@ -3036,14 +3053,17 @@ int SSL_write_early_data(SSL *s, const void *buf, size_t num, size_t *written)
             /*
              * 0-RTT was suppressed. Complete the handshake behind the scenes
              * and report success so the application's early data write loop
-             * finishes. Run the internal SSL_connect() in the CONNECTING state,
-             * as the non-suppressed path does, so ossl_statem_check_finish_init()
-             * does not mistake it for the application leaving the early data
-             * write sequence.
+             * finishes.
+             *
+             * The state must stay NONE: in CONNECTING the client state machine
+             * would try to send early data after a ClientHello that was held
+             * up by a full write buffer.  ossl_statem_check_finish_init() clears
+             * the suppressed flag on every ordinary handshake call, so restore
+             * it afterwards, as this internal call is not the application
+             * leaving the early data write sequence.
              */
-            sc->early_data_state = SSL_EARLY_DATA_CONNECTING;
             ret = SSL_connect(s);
-            sc->early_data_state = SSL_EARLY_DATA_NONE;
+            sc->ext.early_data_suppressed = 1;
             if (ret <= 0)
                 return 0;
             *written = num;
@@ -3194,6 +3214,161 @@ int SSL_shutdown(SSL *s)
     }
 
     ssl_update_error_state(sc);
+    return ret;
+}
+
+/*
+ * Write out a fatal alert queued by SSL_send_fatal_alert(). A record left
+ * partially written by an earlier SSL_write() is completed first, since the
+ * alert cannot be written until it has been. During the handshake the alert
+ * goes into the buffering BIO, so it is only sent once that has been flushed.
+ */
+static int ssl_dispatch_fatal_alert(SSL *s, SSL_CONNECTION *sc)
+{
+    int ret;
+
+    if (sc->s3.alert_dispatch == SSL_ALERT_DISPATCH_PENDING
+        && RECORD_LAYER_write_pending(&sc->rlayer)) {
+        ret = HANDLE_RLAYER_WRITE_RETURN(sc,
+            sc->rlayer.wrlmethod->retry_write_records(sc->rlayer.wrl));
+        if (ret <= 0)
+            return ret;
+        sc->rlayer.wpend_tot = 0;
+    }
+
+    if (sc->s3.alert_dispatch != SSL_ALERT_DISPATCH_NONE) {
+        ret = s->method->ssl_dispatch_alert(s);
+        if (ret <= 0)
+            return ret;
+    }
+
+    if (sc->wbio != NULL) {
+        sc->rwstate = SSL_WRITING;
+        if (BIO_flush(sc->wbio) <= 0)
+            return -1;
+        sc->rwstate = SSL_NOTHING;
+    }
+
+    return 1;
+}
+
+int SSL_send_fatal_alert(SSL *s, uint8_t alert)
+{
+    SSL_CONNECTION *sc;
+    int desc, ret;
+
+#ifndef OPENSSL_NO_QUIC
+    if (IS_QUIC(s)) {
+        /* QUIC reports fatal errors with CONNECTION_CLOSE, not alerts */
+        ERR_raise(ERR_LIB_SSL, SSL_R_WRONG_SSL_VERSION);
+        return -1;
+    }
+#endif
+
+    sc = SSL_CONNECTION_FROM_SSL_ONLY(s);
+    if (sc == NULL) {
+        ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
+        return -1;
+    }
+
+    if (ssl_reset_error_state(sc) == 0) {
+        /*
+         * The connection has already failed. Only a retry of an alert that
+         * an earlier call to this function could not finish writing may
+         * continue, not an alert queued internally by SSLfatal().
+         */
+        if (!sc->s3.app_fatal_alert) {
+            ERR_raise(ERR_LIB_SSL, SSL_R_PROTOCOL_IS_SHUTDOWN);
+            return -1;
+        }
+        sc->statem.error_state = ERROR_STATE_NOERROR;
+    }
+    sc->rwstate = SSL_NOTHING;
+
+    if (sc->handshake_func == NULL) {
+        ERR_raise(ERR_LIB_SSL, SSL_R_UNINITIALIZED);
+        sc->statem.error_state = ERROR_STATE_SSL;
+        return -1;
+    }
+
+    /*
+     * Calling this from a callback invoked by the handshake state machine
+     * would leave the state machine running after the alert has been sent.
+     * Callbacks invoked outside the state machine, for example from the
+     * record layer, are not detected here; calling this function from any
+     * libssl callback is documented as unsupported.
+     */
+    if (ossl_statem_get_in_handshake(sc)) {
+        ERR_raise(ERR_LIB_SSL, ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
+        sc->statem.error_state = ERROR_STATE_SSL;
+        return -1;
+    }
+
+    /*
+     * Map the alert to the wire value in the same way as ssl3_send_alert().
+     * The closure alerts close_notify and user_canceled are not error alerts.
+     */
+    if (SSL_CONNECTION_TREAT_AS_TLS13(sc))
+        desc = tls13_alert_code(alert);
+    else
+        desc = s->method->ssl3_enc->alert_value(alert);
+    if (desc < 0 || desc == SSL3_AD_CLOSE_NOTIFY
+        || desc == TLS1_AD_USER_CANCELLED) {
+        ERR_raise(ERR_LIB_SSL, SSL_R_INVALID_ALERT);
+        sc->statem.error_state = ERROR_STATE_SSL;
+        return -1;
+    }
+
+    if (sc->s3.app_fatal_alert) {
+        /*
+         * A retry: our alert is still queued, or it has been written but
+         * the write BIO has not been flushed yet. Only the same alert can
+         * be retried.
+         */
+        if (sc->s3.send_alert[0] != SSL3_AL_FATAL
+            || sc->s3.send_alert[1] != desc) {
+            ERR_raise(ERR_LIB_SSL, SSL_R_PROTOCOL_IS_SHUTDOWN);
+            sc->statem.error_state = ERROR_STATE_SSL;
+            return -1;
+        }
+    } else if (sc->s3.alert_dispatch != SSL_ALERT_DISPATCH_NONE) {
+        /*
+         * Any other queued alert, such as a close_notify from SSL_shutdown(),
+         * is left alone.
+         */
+        ERR_raise(ERR_LIB_SSL, SSL_R_PROTOCOL_IS_SHUTDOWN);
+        sc->statem.error_state = ERROR_STATE_SSL;
+        return -1;
+    } else {
+        /* A connection that has sent a close_notify cannot send an alert */
+        if ((sc->shutdown & SSL_SENT_SHUTDOWN) != 0) {
+            ERR_raise(ERR_LIB_SSL, SSL_R_PROTOCOL_IS_SHUTDOWN);
+            sc->statem.error_state = ERROR_STATE_SSL;
+            return -1;
+        }
+
+        /*
+         * Put the connection into the same error state as an internally
+         * detected fatal error and queue the alert. This also removes the
+         * session from the cache. In DTLS, stop the retransmission timer
+         * first, so that DTLSv1_handle_timeout() does not retransmit the
+         * current flight after the alert.
+         */
+        if (SSL_CONNECTION_IS_DTLS(sc))
+            dtls1_stop_timer(sc);
+        sc->s3.app_fatal_alert = 1;
+        ossl_statem_send_fatal(sc, alert);
+    }
+
+    ret = ssl_dispatch_fatal_alert(s, sc);
+    /*
+     * Keep the flag while the alert is still queued or not yet flushed, so
+     * that the call can be retried.
+     */
+    if (ret > 0 || !SSL_want_write(s))
+        sc->s3.app_fatal_alert = 0;
+    if (ret <= 0 && !SSL_want_write(s))
+        ssl_update_error_state(sc);
     return ret;
 }
 
@@ -3397,7 +3572,7 @@ long ossl_ctrl_internal(SSL *s, int cmd, long larg, void *parg, int no_quic)
 
         sc->mode |= larg;
 
-        *opts++ = OSSL_PARAM_construct_uint32(OSSL_LIBSSL_RECORD_LAYER_PARAM_MODE,
+        *opts++ = OSSL_PARAM_construct_uint32(OSSL_LIBSSL_RECORD_LAYER_PARAM_mode,
             &sc->mode);
         *opts = OSSL_PARAM_construct_end();
 
@@ -5310,8 +5485,7 @@ void ssl_update_cache(SSL_CONNECTION *s, int mode)
      * Do not cache (on the server) these sessions that are not resumable
      * (clients can set SSL_VERIFY_PEER without needing a sid_ctx set).
      */
-    if (s->server && s->session->sid_ctx_length == 0
-        && (s->verify_mode & SSL_VERIFY_PEER) != 0)
+    if (s->server && ssl_session_lacks_sid_ctx(s))
         return;
 
     i = s->session_ctx->session_cache_mode;
@@ -6191,6 +6365,14 @@ SSL_CTX *SSL_set_SSL_CTX(SSL *ssl, SSL_CTX *ctx)
     SSL_CTX_free(ssl->ctx); /* decrement reference count */
     ssl->ctx = ctx;
 
+    /*
+     * The ClientHello extensions collected so far are indexed by the custom
+     * extensions of the previous CERT.  Have them collected again before any
+     * custom extension is parsed.
+     */
+    if (sc->clienthello != NULL)
+        sc->clienthello->cert_replaced = 1;
+
     return ssl->ctx;
 
 err:
@@ -6207,6 +6389,7 @@ int SSL_CTX_set_default_verify_paths(SSL_CTX *ctx)
 
 int SSL_CTX_set_default_verify_dir(SSL_CTX *ctx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     X509_LOOKUP *lookup;
 
     lookup = X509_STORE_add_lookup(ctx->cert_store, X509_LOOKUP_hash_dir());
@@ -6214,17 +6397,18 @@ int SSL_CTX_set_default_verify_dir(SSL_CTX *ctx)
         return 0;
 
     /* We ignore errors, in case the directory doesn't exist */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
 
     X509_LOOKUP_add_dir(lookup, NULL, X509_FILETYPE_DEFAULT);
 
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     return 1;
 }
 
 int SSL_CTX_set_default_verify_file(SSL_CTX *ctx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     X509_LOOKUP *lookup;
 
     lookup = X509_STORE_add_lookup(ctx->cert_store, X509_LOOKUP_file());
@@ -6232,18 +6416,19 @@ int SSL_CTX_set_default_verify_file(SSL_CTX *ctx)
         return 0;
 
     /* We ignore errors, in case the file doesn't exist */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
 
     X509_LOOKUP_load_file_ex(lookup, NULL, X509_FILETYPE_DEFAULT, ctx->libctx,
         ctx->propq);
 
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     return 1;
 }
 
 int SSL_CTX_set_default_verify_store(SSL_CTX *ctx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     X509_LOOKUP *lookup;
 
     lookup = X509_STORE_add_lookup(ctx->cert_store, X509_LOOKUP_store());
@@ -6251,11 +6436,11 @@ int SSL_CTX_set_default_verify_store(SSL_CTX *ctx)
         return 0;
 
     /* We ignore errors, in case the directory doesn't exist */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
 
     X509_LOOKUP_add_store_ex(lookup, NULL, ctx->libctx, ctx->propq);
 
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     return 1;
 }
@@ -6956,7 +7141,7 @@ uint64_t SSL_set_options(SSL *s, uint64_t op)
 
     sc->options |= op;
 
-    *opts++ = OSSL_PARAM_construct_uint64(OSSL_LIBSSL_RECORD_LAYER_PARAM_OPTIONS,
+    *opts++ = OSSL_PARAM_construct_uint64(OSSL_LIBSSL_RECORD_LAYER_PARAM_options,
         &sc->options);
     *opts = OSSL_PARAM_construct_end();
 
@@ -6987,7 +7172,7 @@ uint64_t SSL_clear_options(SSL *s, uint64_t op)
 
     sc->options &= ~op;
 
-    *opts++ = OSSL_PARAM_construct_uint64(OSSL_LIBSSL_RECORD_LAYER_PARAM_OPTIONS,
+    *opts++ = OSSL_PARAM_construct_uint64(OSSL_LIBSSL_RECORD_LAYER_PARAM_options,
         &sc->options);
     *opts = OSSL_PARAM_construct_end();
 
@@ -7106,12 +7291,20 @@ static int ct_extract_ocsp_response_scts(SSL_CONNECTION *s)
             if (single == NULL)
                 continue;
 
+            /*
+             * A single response without the SCT extension, the usual case, or
+             * with a duplicated or undecodable one contributes no SCTs. It
+             * must not discard the SCTs delivered in the certificate or the
+             * TLS extension, nor leave the decoder's errors on the queue.
+             */
+            ERR_set_mark();
             scts = OCSP_SINGLERESP_get1_ext_d2i(single,
                 NID_ct_cert_scts, NULL, NULL);
             if (scts == NULL) {
-                scts_extracted = -1;
-                goto err;
+                ERR_pop_to_mark();
+                continue;
             }
+            ERR_clear_last_mark();
 
             ret = ct_move_scts(&s->scts, scts,
                 SCT_SOURCE_OCSP_STAPLED_RESPONSE);
@@ -8014,6 +8207,7 @@ void SSL_set_post_handshake_auth(SSL *ssl, int val)
 int SSL_verify_client_post_handshake(SSL *ssl)
 {
     SSL_CONNECTION *sc = SSL_CONNECTION_FROM_SSL(ssl);
+    int canask;
 
 #ifndef OPENSSL_NO_QUIC
     if (IS_QUIC(ssl)) {
@@ -8059,6 +8253,10 @@ int SSL_verify_client_post_handshake(SSL *ssl)
         ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
         return 0;
     case SSL_PHA_EXT_RECEIVED:
+        if (RECORD_LAYER_write_pending(&sc->rlayer)) {
+            ERR_raise(ERR_LIB_SSL, SSL_R_BAD_WRITE_RETRY);
+            return 0;
+        }
         break;
     case SSL_PHA_REQUEST_PENDING:
         ERR_raise(ERR_LIB_SSL, SSL_R_REQUEST_PENDING);
@@ -8071,9 +8269,12 @@ int SSL_verify_client_post_handshake(SSL *ssl)
     sc->post_handshake_auth = SSL_PHA_REQUEST_PENDING;
 
     /* checks verify_mode and algorithm_auth */
-    if (!send_certificate_request(sc)) {
+    if ((canask = send_certificate_request(sc)) <= 0) {
         sc->post_handshake_auth = SSL_PHA_EXT_RECEIVED; /* restore on error */
-        ERR_raise(ERR_LIB_SSL, SSL_R_INVALID_CONFIG);
+        if (canask < 0)
+            ERR_raise(ERR_LIB_SSL, SSL_R_WRONG_CERTIFICATE_TYPE);
+        else
+            ERR_raise(ERR_LIB_SSL, SSL_R_INVALID_CONFIG);
         return 0;
     }
 
@@ -8117,15 +8318,16 @@ const EVP_CIPHER *ssl_evp_cipher_fetch(OSSL_LIB_CTX *libctx,
     const char *name,
     const char *properties)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     const EVP_CIPHER *ciph;
 
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     ciph = EVP_CIPHER_fetch(libctx, name, properties);
     if (ciph != NULL) {
         OSSL_PARAM params[2];
         int decrypt_only = 0;
 
-        params[0] = OSSL_PARAM_construct_int(OSSL_CIPHER_PARAM_DECRYPT_ONLY,
+        params[0] = OSSL_PARAM_construct_int(OSSL_CIPHER_PARAM_decrypt_only,
             &decrypt_only);
         params[1] = OSSL_PARAM_construct_end();
         if (EVP_CIPHER_get_params((EVP_CIPHER *)ciph, params)
@@ -8135,7 +8337,7 @@ const EVP_CIPHER *ssl_evp_cipher_fetch(OSSL_LIB_CTX *libctx,
             ciph = NULL;
         }
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
     return ciph;
 }
 

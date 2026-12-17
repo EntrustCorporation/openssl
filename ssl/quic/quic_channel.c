@@ -271,18 +271,8 @@ static int ch_init(QUIC_CHANNEL *ch)
 
     ossl_quic_tx_packetiser_set_ack_tx_cb(ch->txp, ch_on_txp_ack_tx, ch);
 
-    /*
-     * qrx does not exist yet, then we must be dealing with client channel
-     * (QUIC connection initiator).
-     * If qrx exists already, then we are dealing with server channel which
-     * qrx gets created by port_default_packet_handler() before
-     * port_default_packet_handler() accepts connection and creates channel
-     * for it.
-     * The exception here is tserver which always creates channel,
-     * before the first packet is ever seen.
-     */
-    if (ch->qrx == NULL && ch->is_tserver_ch == 0) {
-        /* we are regular client, create channel */
+    /* The port may provide a receiver for an incoming connection. */
+    if (ch->qrx == NULL) {
         qrx_args.libctx = ch->port->engine->libctx;
         qrx_args.demux = ch->port->demux;
         qrx_args.short_conn_id_len = rx_short_dcid_len;
@@ -292,22 +282,15 @@ static int ch_init(QUIC_CHANNEL *ch)
             goto err;
     }
 
-    if (ch->qrx != NULL) {
-        /*
-         * callbacks for channels associated with tserver's port
-         * are set up later when we call ossl_quic_channel_bind_qrx()
-         * in port_default_packet_handler()
-         */
-        if (!ossl_qrx_set_late_validation_cb(ch->qrx,
-                rx_late_validate,
-                ch))
-            goto err;
+    if (!ossl_qrx_set_late_validation_cb(ch->qrx,
+            rx_late_validate,
+            ch))
+        goto err;
 
-        if (!ossl_qrx_set_key_update_cb(ch->qrx,
-                rxku_detected,
-                ch))
-            goto err;
-    }
+    if (!ossl_qrx_set_key_update_cb(ch->qrx,
+            rxku_detected,
+            ch))
+        goto err;
 
     ch->rsqp = ossl_quic_rstream_qparm_new(ch);
     if (ch->rsqp == NULL)
@@ -456,17 +439,6 @@ int ossl_quic_channel_init(QUIC_CHANNEL *ch)
     return ch_init(ch);
 }
 
-void ossl_quic_channel_bind_qrx(QUIC_CHANNEL *tserver_ch, OSSL_QRX *qrx)
-{
-    if (tserver_ch->qrx == NULL && tserver_ch->is_tserver_ch == 1) {
-        tserver_ch->qrx = qrx;
-        ossl_qrx_set_late_validation_cb(tserver_ch->qrx, rx_late_validate,
-            tserver_ch);
-        ossl_qrx_set_key_update_cb(tserver_ch->qrx, rxku_detected,
-            tserver_ch);
-    }
-}
-
 QUIC_CHANNEL *ossl_quic_channel_alloc(const QUIC_CHANNEL_ARGS *args)
 {
     QUIC_CHANNEL *ch;
@@ -480,7 +452,6 @@ QUIC_CHANNEL *ossl_quic_channel_alloc(const QUIC_CHANNEL_ARGS *args)
     ch->lcidm = args->lcidm;
     ch->srtm = args->srtm;
     ch->qrx = args->qrx;
-    ch->is_tserver_ch = args->is_tserver_ch;
 #ifndef OPENSSL_NO_QLOG
     ch->use_qlog = args->use_qlog;
 
@@ -2493,6 +2464,9 @@ static void ch_rx_handle_packet(QUIC_CHANNEL *ch, int channel_only)
         if (ch->qrx_pkt->hdr->version != 0)
             return;
 
+        if (!ossl_quic_conn_id_eq(&ch->qrx_pkt->hdr->src_conn_id, &ch->init_dcid))
+            return;
+
         /*
          * RFC 9000 s. 6.2: If a client receives a version negotiation
          * packet, we need to do the following:
@@ -3461,6 +3435,13 @@ void ossl_quic_channel_on_new_conn_id(QUIC_CHANNEL *ch,
         return;
     }
 
+    /*
+     * do nothing if dealing with older NEW_CONN_ID frame or retransmission.
+     */
+    if (new_remote_seq_num == ch->cur_remote_seq_num)
+        return;
+    ch->on_new_conn_id_handled++;
+
     if (new_remote_seq_num > ch->cur_remote_seq_num) {
         /* Add new stateless reset token */
         if (!ossl_quic_srtm_add(ch->srtm, ch, new_remote_seq_num,
@@ -4103,12 +4084,7 @@ void ossl_quic_channel_set_msg_callback(QUIC_CHANNEL *ch,
     ossl_qtx_set_msg_callback(ch->qtx, msg_callback, msg_callback_ssl);
     ossl_quic_tx_packetiser_set_msg_callback(ch->txp, msg_callback,
         msg_callback_ssl);
-    /*
-     * postpone msg callback setting for tserver until port calls
-     * port_bind_channel().
-     */
-    if (ch->is_tserver_ch == 0)
-        ossl_qrx_set_msg_callback(ch->qrx, msg_callback, msg_callback_ssl);
+    ossl_qrx_set_msg_callback(ch->qrx, msg_callback, msg_callback_ssl);
 }
 
 void ossl_quic_channel_set_msg_callback_arg(QUIC_CHANNEL *ch,
@@ -4118,12 +4094,7 @@ void ossl_quic_channel_set_msg_callback_arg(QUIC_CHANNEL *ch,
     ossl_qtx_set_msg_callback_arg(ch->qtx, msg_callback_arg);
     ossl_quic_tx_packetiser_set_msg_callback_arg(ch->txp, msg_callback_arg);
 
-    /*
-     * postpone msg callback setting for tserver until port calls
-     * port_bind_channel().
-     */
-    if (ch->is_tserver_ch == 0)
-        ossl_qrx_set_msg_callback_arg(ch->qrx, msg_callback_arg);
+    ossl_qrx_set_msg_callback_arg(ch->qrx, msg_callback_arg);
 }
 
 void ossl_quic_channel_set_txku_threshold_override(QUIC_CHANNEL *ch,
@@ -4413,4 +4384,14 @@ uint64_t ossl_quic_channel_get_path_challenge_count(const QUIC_CHANNEL *ch)
 uint64_t ossl_quic_channel_get_path_response_count(const QUIC_CHANNEL *ch)
 {
     return ch->path_response_tx;
+}
+
+uint64_t ossl_quic_channel_get_on_new_conn_id_handled(const QUIC_CHANNEL *ch)
+{
+    return ch->on_new_conn_id_handled;
+}
+
+const QUIC_CONN_ID *ossl_quic_channel_get_init_dcid(const QUIC_CHANNEL *ch)
+{
+    return &ch->init_dcid;
 }

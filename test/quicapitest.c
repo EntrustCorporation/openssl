@@ -7,6 +7,13 @@
  * https://www.openssl.org/source/license.html
  */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+/* We need RAND_set_rand_method() to make RAND_bytes() fail */
+#define OPENSSL_SUPPRESS_DEPRECATED
+
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
@@ -74,15 +81,13 @@ static int test_quic_write_read(int idx)
 {
     SSL_CTX *cctx = NULL;
     SSL_CTX *sctx = NULL;
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int j, k, ret = 0;
     unsigned char buf[20], scratch[64];
     static char *msg = "A test message";
     size_t msglen = strlen(msg);
     size_t numbytes = 0;
     int ssock = 0, csock = 0;
-    uint64_t sid = UINT64_MAX;
     SSL_SESSION *sess = NULL;
 
     if (idx >= 1 && !qtest_supports_blocking())
@@ -91,12 +96,12 @@ static int test_quic_write_read(int idx)
     cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
     for (k = 0; k < 2; k++) {
         if (!TEST_ptr(cctx)
-            || !TEST_true(qtest_create_quic_objects(libctx, cctx, sctx,
+            || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, sctx,
                 cert, privkey,
                 idx >= 1
                     ? QTEST_FLAG_BLOCK
                     : 0,
-                &qtserv, &clientquic,
+                &listener, &clientquic,
                 NULL, NULL))
             || !TEST_true(SSL_set_tlsext_host_name(clientquic, "localhost")))
             goto end;
@@ -104,18 +109,16 @@ static int test_quic_write_read(int idx)
         if (sess != NULL && !TEST_true(SSL_set_session(clientquic, sess)))
             goto end;
 
-        if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+        if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+                &serverquic)))
             goto end;
 
         if (idx >= 1) {
-            if (!TEST_true(BIO_get_fd(ossl_quic_tserver_get0_rbio(qtserv),
-                    &ssock)))
+            if (!TEST_true(BIO_get_fd(SSL_get_rbio(listener), &ssock)))
                 goto end;
             if (!TEST_int_gt(csock = SSL_get_rfd(clientquic), 0))
                 goto end;
         }
-
-        sid = 0; /* client-initiated bidirectional stream */
 
         for (j = 0; j < 2; j++) {
             /* Check that sending and receiving app data is ok */
@@ -127,28 +130,31 @@ static int test_quic_write_read(int idx)
                     if (!TEST_true(wait_until_sock_readable(ssock)))
                         goto end;
 
-                    ossl_quic_tserver_tick(qtserv);
+                    SSL_handle_events(listener);
 
-                    if (!TEST_true(ossl_quic_tserver_read(qtserv, sid, buf,
-                            sizeof(buf),
-                            &numbytes)))
-                        goto end;
+                    if (!SSL_read_ex(serverquic, buf, sizeof(buf), &numbytes)) {
+                        if (!TEST_int_eq(SSL_get_error(serverquic, 0),
+                                SSL_ERROR_WANT_READ))
+                            goto end;
+                        numbytes = 0;
+                    }
                 } while (numbytes == 0);
-
-                if (!TEST_mem_eq(buf, numbytes, msg, msglen))
+            } else {
+                SSL_handle_events(listener);
+                if (!TEST_true(SSL_read_ex(serverquic, buf, sizeof(buf),
+                        &numbytes)))
                     goto end;
             }
+            if (!TEST_mem_eq(buf, numbytes, msg, msglen))
+                goto end;
 
             if (idx >= 2 && j > 0)
                 /* Introduce permanent socket error */
                 BIO_closesocket(csock);
 
-            ossl_quic_tserver_tick(qtserv);
-            if (!TEST_true(ossl_quic_tserver_write(qtserv, sid,
-                    (unsigned char *)msg,
-                    msglen, &numbytes)))
+            if (!TEST_true(SSL_write_ex(serverquic, msg, msglen, &numbytes)))
                 goto end;
-            ossl_quic_tserver_tick(qtserv);
+            SSL_handle_events(listener);
             SSL_handle_events(clientquic);
 
             if (idx >= 2 && j > 0) {
@@ -198,18 +204,20 @@ static int test_quic_write_read(int idx)
                 goto end;
         }
 
-        if (!TEST_true(qtest_shutdown(qtserv, clientquic)))
+        if (!TEST_true(qtest_shutdown_ssl(listener, clientquic)))
             goto end;
 
         if (sctx == NULL) {
-            sctx = ossl_quic_tserver_get0_ssl_ctx(qtserv);
+            sctx = SSL_get_SSL_CTX(listener);
             if (!TEST_true(SSL_CTX_up_ref(sctx))) {
                 sctx = NULL;
                 goto end;
             }
         }
-        ossl_quic_tserver_free(qtserv);
-        qtserv = NULL;
+        SSL_free(serverquic);
+        serverquic = NULL;
+        SSL_free(listener);
+        listener = NULL;
         SSL_free(clientquic);
         clientquic = NULL;
 
@@ -221,7 +229,8 @@ static int test_quic_write_read(int idx)
 
 end:
     SSL_SESSION_free(sess);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
     SSL_CTX_free(sctx);
@@ -321,10 +330,9 @@ static int test_fin_only_blocking(void)
 {
     SSL_CTX *cctx = NULL;
     SSL_CTX *sctx = NULL;
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
+    SSL *sstream = NULL;
     const char *msg = "Hello World";
-    uint64_t sid;
     size_t numbytes;
     unsigned char buf[32];
     int ret = 0;
@@ -335,33 +343,33 @@ static int test_fin_only_blocking(void)
 
     cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, sctx,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, sctx,
             cert, privkey,
             QTEST_FLAG_BLOCK,
-            &qtserv, &clientquic,
+            &listener, &clientquic,
             NULL, NULL))
         || !TEST_true(SSL_set_tlsext_host_name(clientquic, "localhost")))
         goto end;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto end;
 
-    if (!TEST_true(ossl_quic_tserver_stream_new(qtserv, 0, &sid))
-        || !TEST_true(ossl_quic_tserver_write(qtserv, sid,
-            (unsigned char *)msg,
-            strlen(msg), &numbytes))
+    if (!TEST_ptr(sstream = SSL_new_stream(serverquic, 0))
+        || !TEST_true(SSL_write_ex(sstream, msg, strlen(msg), &numbytes))
         || !TEST_size_t_eq(strlen(msg), numbytes))
         goto end;
 
-    ossl_quic_tserver_tick(qtserv);
+    SSL_handle_events(listener);
 
     if (!TEST_true(SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes))
         || !TEST_mem_eq(msg, strlen(msg), buf, numbytes))
 
         goto end;
 
-    if (!TEST_true(ossl_quic_tserver_conclude(qtserv, sid)))
+    if (!TEST_true(SSL_stream_conclude(sstream, 0)))
         goto end;
+    SSL_handle_events(listener);
 
     timer = ossl_time_now();
     if (!TEST_false(SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)))
@@ -376,13 +384,15 @@ static int test_fin_only_blocking(void)
         || !TEST_uint64_t_le(ossl_time2ms(timediff), 40))
         goto end;
 
-    if (!TEST_true(qtest_shutdown(qtserv, clientquic)))
+    if (!TEST_true(qtest_shutdown_ssl(listener, clientquic)))
         goto end;
 
     ret = 1;
 
 end:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(sstream);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
     SSL_CTX_free(sctx);
@@ -450,6 +460,32 @@ err:
     return testresult;
 }
 
+/* SSL_send_fatal_alert() is not supported on QUIC objects */
+static int test_send_fatal_alert(void)
+{
+    SSL_CTX *ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
+    SSL *ssl = NULL;
+    int testresult = 0;
+
+    if (!TEST_ptr(ctx)
+        || !TEST_ptr(ssl = SSL_new(ctx)))
+        goto err;
+
+    ERR_clear_error();
+    if (!TEST_int_eq(SSL_send_fatal_alert(ssl, SSL_AD_INTERNAL_ERROR), -1)
+        || !TEST_int_eq(ERR_GET_REASON(ERR_peek_last_error()),
+            SSL_R_WRONG_SSL_VERSION))
+        goto err;
+
+    testresult = 1;
+err:
+    ERR_clear_error();
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+
+    return testresult;
+}
+
 static int test_cipher_find(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
@@ -506,15 +542,15 @@ err:
 static int test_version(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
-            privkey, 0, &qtserv,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
+            privkey, 0, &listener,
             &clientquic, NULL, NULL))
-        || !TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+        || !TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     if (!TEST_int_eq(SSL_version(clientquic), OSSL_QUIC1_VERSION)
@@ -528,7 +564,8 @@ static int test_version(void)
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
 
@@ -543,8 +580,7 @@ err:
 static int test_ssl_trace(void)
 {
     SSL_CTX *cctx = NULL;
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     BIO *bio = NULL;
     char *reffile = NULL;
@@ -552,17 +588,18 @@ static int test_ssl_trace(void)
     if (!TEST_ptr(cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method()))
         || !TEST_ptr(bio = BIO_new(BIO_s_mem()))
         || !TEST_true(SSL_CTX_set_ciphersuites(cctx, "TLS_AES_128_GCM_SHA256"))
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv,
+            &listener,
             &clientquic, NULL, NULL)))
         goto err;
 
     SSL_set_msg_callback(clientquic, SSL_trace);
     SSL_set_msg_callback_arg(clientquic, bio);
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     /* Skip the comparison of the trace when the fips provider is used. */
@@ -583,7 +620,8 @@ static int test_ssl_trace(void)
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
     BIO_free(bio);
@@ -666,8 +704,8 @@ static int test_new_token(void)
     SSL_CTX *cctx = NULL;
     SSL *clientquic = NULL;
     SSL *clientquic2 = NULL;
-    QUIC_TSERVER *qtserv = NULL;
-    QUIC_TSERVER *qtserv2 = NULL;
+    SSL *listener = NULL, *serverquic = NULL;
+    SSL *listener2 = NULL, *serverquic2 = NULL;
     int testresult = 0;
     BIO *bio = NULL;
     char msg[] = "The Quic Brown Fox";
@@ -675,10 +713,10 @@ static int test_new_token(void)
 
     if (!TEST_ptr(cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method()))
         || !TEST_ptr(bio = BIO_new(BIO_s_mem()))
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv,
+            &listener,
             &clientquic, NULL, NULL)))
 
         goto err;
@@ -686,7 +724,8 @@ static int test_new_token(void)
     SSL_set_msg_callback(clientquic, SSL_trace);
     SSL_set_msg_callback_arg(clientquic, bio);
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     /* Send data from the client */
@@ -697,12 +736,12 @@ static int test_new_token(void)
         goto err;
 
     /* Receive data at the server */
-    ossl_quic_tserver_tick(qtserv);
+    SSL_handle_events(listener);
 
-    if (!TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv2,
+            &listener2,
             &clientquic2, NULL, NULL)))
         goto err;
 
@@ -710,7 +749,8 @@ static int test_new_token(void)
     SSL_set_msg_callback_arg(clientquic2, bio);
 
     /* once we have our new token, create the subsequent connection */
-    if (!TEST_true(qtest_create_quic_connection(qtserv2, clientquic2)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener2, clientquic2,
+            &serverquic2)))
         goto err;
 
     /* Skip the comparison of the trace when the fips provider is used. */
@@ -719,8 +759,10 @@ static int test_new_token(void)
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
-    ossl_quic_tserver_free(qtserv2);
+    SSL_free(serverquic);
+    SSL_free(listener);
+    SSL_free(serverquic2);
+    SSL_free(listener2);
     SSL_free(clientquic);
     SSL_free(clientquic2);
     SSL_CTX_free(cctx);
@@ -1011,13 +1053,13 @@ static int test_bio_ssl(void)
      */
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
     SSL *clientquic = NULL, *stream = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *listener = NULL, *serverquic = NULL, *sstream = NULL;
     int testresult = 0;
     BIO *cbio = NULL, *strbio = NULL, *thisbio;
     const char *msg = "Hello world";
     int abortctr = 0, err, clienterr = 0, servererr = 0, retc = 0, rets = 0;
     size_t written, readbytes, msglen;
-    int sid = 0, i;
+    int i;
     unsigned char buf[80];
 
     if (!TEST_ptr(cctx))
@@ -1029,13 +1071,13 @@ static int test_bio_ssl(void)
 
     /*
      * We must configure the ALPN/peer address etc so we get the SSL object in
-     * order to pass it to qtest_create_quic_objects for configuration.
+     * order to pass it to qtest_create_quic_objects_ex for configuration.
      */
     if (!TEST_int_eq(BIO_get_ssl(cbio, &clientquic), 1))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_objects(libctx, NULL, NULL, cert, privkey,
-            QTEST_FLAG_FAKE_TIME, &qtserv,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, NULL, NULL, cert,
+            privkey, QTEST_FLAG_FAKE_TIME, &listener,
             &clientquic, NULL, NULL)))
         goto err;
 
@@ -1060,11 +1102,17 @@ static int test_bio_ssl(void)
         }
 
         if (!servererr && rets <= 0) {
-            ossl_quic_tserver_tick(qtserv);
+            SSL_handle_events(listener);
             qtest_add_time(100);
-            servererr = ossl_quic_tserver_is_term_any(qtserv);
-            if (!servererr)
-                rets = ossl_quic_tserver_is_handshake_confirmed(qtserv);
+            if (serverquic == NULL)
+                serverquic = SSL_accept_connection(listener, 0);
+            if (serverquic != NULL) {
+                QUIC_CHANNEL *ch = ossl_quic_conn_get_channel(serverquic);
+
+                servererr = ossl_quic_channel_is_term_any(ch);
+                if (!servererr)
+                    rets = ossl_quic_channel_is_handshake_confirmed(ch);
+            }
         }
 
         if (clienterr && servererr)
@@ -1076,20 +1124,25 @@ static int test_bio_ssl(void)
         }
     } while ((!retc && !clienterr) || (rets <= 0 && !servererr));
 
+    /* Accept each client stream on the server with SSL_accept_stream() */
+    if (!TEST_true(SSL_set_default_stream_mode(serverquic,
+            SSL_DEFAULT_STREAM_MODE_NONE)))
+        goto err;
+
     /*
      * 2 loops: The first using the default stream, and the second using a new
      * client initiated bidi stream.
      */
     for (i = 0, thisbio = cbio; i < 2; i++) {
-        if (!TEST_true(ossl_quic_tserver_read(qtserv, sid, buf, sizeof(buf),
-                &readbytes))
+        SSL_free(sstream);
+        if (!TEST_ptr(sstream = SSL_accept_stream(serverquic, 0))
+            || !TEST_true(SSL_read_ex(sstream, buf, sizeof(buf), &readbytes))
             || !TEST_mem_eq(msg, msglen, buf, readbytes))
             goto err;
 
-        if (!TEST_true(ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg,
-                msglen, &written)))
+        if (!TEST_true(SSL_write_ex(sstream, msg, msglen, &written)))
             goto err;
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
 
         if (!TEST_true(BIO_read_ex(thisbio, buf, sizeof(buf), &readbytes))
             || !TEST_mem_eq(msg, msglen, buf, readbytes))
@@ -1101,13 +1154,7 @@ static int test_bio_ssl(void)
         if (!TEST_true(SSL_set_mode(clientquic, 0)))
             goto err;
 
-        /*
-         * Now create a new stream and repeat. The bottom two bits of the stream
-         * id represents whether the stream is bidi and whether it is client
-         * initiated or not. For client initiated bidi they are both 0. So the
-         * first client initiated bidi stream is 0 and the next one is 4.
-         */
-        sid = 4;
+        /* Now create a new stream and repeat */
         stream = SSL_new_stream(clientquic, 0);
         if (!TEST_ptr(stream))
             goto err;
@@ -1126,7 +1173,7 @@ static int test_bio_ssl(void)
         if (!TEST_true(BIO_write_ex(thisbio, msg, msglen, &written)))
             goto err;
 
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
     }
 
     testresult = 1;
@@ -1134,7 +1181,9 @@ err:
     BIO_free_all(cbio);
     BIO_free_all(strbio);
     SSL_free(stream);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(sstream);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_CTX_free(cctx);
 
     return testresult;
@@ -1148,8 +1197,7 @@ err:
 static int test_back_pressure(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     unsigned char *msg = NULL;
     const size_t msglen = 1024;
@@ -1158,10 +1206,11 @@ static int test_back_pressure(void)
     int i;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
-            privkey, 0, &qtserv,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
+            privkey, 0, &listener,
             &clientquic, NULL, NULL))
-        || !TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+        || !TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     msg = OPENSSL_malloc(msglen);
@@ -1185,9 +1234,8 @@ static int test_back_pressure(void)
         }
 
         /* Receive data at the server */
-        ossl_quic_tserver_tick(qtserv);
-        if (!TEST_true(ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf),
-                &readbytes)))
+        SSL_handle_events(listener);
+        if (!TEST_true(SSL_read_ex(serverquic, buf, sizeof(buf), &readbytes)))
             goto err;
     }
 
@@ -1199,7 +1247,8 @@ static int test_back_pressure(void)
     testresult = 1;
 err:
     SSL_free(clientquic);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_CTX_free(cctx);
     OPENSSL_free(msg);
 
@@ -1224,8 +1273,7 @@ static void dgram_cb(int write_p, int version, int content_type,
 static int test_multiple_dgrams(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     unsigned char *buf;
     const size_t buflen = 1400;
@@ -1235,10 +1283,11 @@ static int test_multiple_dgrams(void)
 
     if (!TEST_ptr(cctx)
         || !TEST_ptr(buf)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
-            privkey, 0, &qtserv,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
+            privkey, 0, &listener,
             &clientquic, NULL, NULL))
-        || !TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+        || !TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     dgram_ctr = 0;
@@ -1253,7 +1302,8 @@ static int test_multiple_dgrams(void)
 err:
     OPENSSL_free(buf);
     SSL_free(clientquic);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_CTX_free(cctx);
 
     return testresult;
@@ -1285,8 +1335,7 @@ static int non_io_retry_cert_verify_cb(X509_STORE_CTX *ctx, void *arg)
 static int test_non_io_retry(int idx)
 {
     SSL_CTX *cctx;
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     int flags = 0, allow = 0;
 
@@ -1300,25 +1349,73 @@ static int test_non_io_retry(int idx)
     SSL_CTX_set_cert_verify_callback(cctx, non_io_retry_cert_verify_cb, &allow);
 
     flags = (idx >= 1) ? QTEST_FLAG_BLOCK : 0;
-    if (!TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey,
-            flags, &qtserv, &clientquic, NULL,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
+            privkey, flags, &listener, &clientquic, NULL,
             NULL))
-        || !TEST_true(qtest_create_quic_connection_ex(qtserv, clientquic,
-            SSL_ERROR_WANT_RETRY_VERIFY))
+        || !TEST_true(qtest_create_quic_connection_ssl_ex(listener, clientquic,
+            &serverquic, SSL_ERROR_WANT_RETRY_VERIFY))
         || !TEST_int_eq(SSL_want(clientquic), SSL_RETRY_VERIFY))
         goto err;
 
     allow = 1;
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     testresult = 1;
 err:
     SSL_free(clientquic);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_CTX_free(cctx);
 
     return testresult;
+}
+
+/* A failure before accept must return with the worker already joined. */
+static int test_blocking_quic_connect_failure(int idx)
+{
+    SSL_CTX *cctx = NULL;
+    SSL *listener = NULL, *client = NULL, *server = NULL;
+    int ret = 0;
+
+    if (!qtest_supports_blocking())
+        return TEST_skip("Blocking tests not supported in this build");
+
+    if (!TEST_ptr(cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method()))
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
+            privkey, QTEST_FLAG_BLOCK, &listener, &client, NULL, NULL))
+        || !TEST_true(SSL_get_blocking_mode(client)))
+        goto end;
+
+    if (idx == 0) {
+        /* Fail SSL_connect() locally without sending an Initial. */
+        if (!TEST_true(SSL_set1_initial_peer_addr(client, NULL)))
+            goto end;
+    } else {
+        /* Fail the listener before it has a channel to report the error. */
+        ossl_quic_port_raise_net_error(ossl_quic_listener_get_port(listener),
+            NULL);
+        ERR_clear_error();
+    }
+
+    if (!TEST_false(qtest_create_quic_connection_ssl(listener, client, &server))
+        || !TEST_ptr_null(server))
+        goto end;
+    if (idx == 1) {
+        SSL_CONN_CLOSE_INFO info;
+
+        if (!TEST_true(SSL_get_conn_close_info(client, &info, sizeof(info)))
+            || !TEST_str_eq(info.reason, "QUIC test server handshake failed"))
+            goto end;
+    }
+    ret = 1;
+end:
+    SSL_free(server);
+    SSL_free(listener);
+    SSL_free(client);
+    SSL_CTX_free(cctx);
+    return ret;
 }
 
 static int use_session_cb_cnt = 0;
@@ -1377,8 +1474,8 @@ static int find_session_cb(SSL *ssl, const unsigned char *identity,
 static int test_quic_psk(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *c = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL_CTX *sctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_server_method());
+    SSL *c = NULL, *listener = NULL, *serverquic = NULL;
     SSL *stream = NULL;
     unsigned char zeros[SSL3_RANDOM_SIZE] = { 0 };
     unsigned char snonce[SSL3_RANDOM_SIZE];
@@ -1386,13 +1483,14 @@ static int test_quic_psk(void)
     int testresult = 0;
 
     if (!TEST_ptr(cctx)
+        || !TEST_ptr(sctx)
         /* No cert or private key for the server, i.e. PSK only */
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, NULL,
-            NULL, 0, &qtserv, &c, NULL, NULL)))
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, sctx, NULL,
+            NULL, 0, &listener, &c, NULL, NULL)))
         goto end;
 
     SSL_set_psk_use_session_callback(c, use_session_cb);
-    ossl_quic_tserver_set_psk_find_session_cb(qtserv, find_session_cb);
+    SSL_CTX_set_psk_find_session_callback(sctx, find_session_cb);
     use_session_cb_cnt = 0;
     find_session_cb_cnt = 0;
 
@@ -1401,7 +1499,7 @@ static int test_quic_psk(void)
     if (!TEST_ptr(clientpsk) || !TEST_true(SSL_SESSION_up_ref(clientpsk)))
         goto end;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, c))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, c, &serverquic))
         || !TEST_int_eq(1, find_session_cb_cnt)
         || !TEST_int_eq(1, use_session_cb_cnt)
         /* Check that we actually used the PSK */
@@ -1436,8 +1534,10 @@ static int test_quic_psk(void)
 end:
     SSL_free(stream);
     SSL_free(c);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
     SSL_SESSION_free(clientpsk);
     SSL_SESSION_free(serverpsk);
     clientpsk = serverpsk = NULL;
@@ -1448,9 +1548,8 @@ end:
 static int test_client_auth(int idx)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL_CTX *sctx = SSL_CTX_new_ex(libctx, NULL, TLS_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL_CTX *sctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_server_method());
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     unsigned char buf[20];
     static char *msg = "A test message";
@@ -1471,8 +1570,8 @@ static int test_client_auth(int idx)
                 SSL_FILETYPE_PEM))))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_objects(libctx, cctx, sctx, cert,
-            privkey, 0, &qtserv,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, cctx, sctx, cert,
+            privkey, 0, &listener,
             &clientquic, NULL, NULL)))
         goto err;
 
@@ -1483,7 +1582,8 @@ static int test_client_auth(int idx)
     }
 
     if (idx == 0) {
-        if (!TEST_false(qtest_create_quic_connection(qtserv, clientquic)))
+        if (!TEST_false(qtest_create_quic_connection_ssl(listener, clientquic,
+                &serverquic)))
             goto err;
 
         /* negative test passed */
@@ -1491,7 +1591,8 @@ static int test_client_auth(int idx)
         goto err;
     }
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     /* Check that sending and receiving app data is ok */
@@ -1499,13 +1600,13 @@ static int test_client_auth(int idx)
         || !TEST_size_t_eq(numbytes, msglen))
         goto err;
 
-    ossl_quic_tserver_tick(qtserv);
-    if (!TEST_true(ossl_quic_tserver_write(qtserv, 0,
-            (unsigned char *)msg,
-            msglen, &numbytes)))
+    SSL_handle_events(listener);
+    if (!TEST_true(SSL_read_ex(serverquic, buf, sizeof(buf), &numbytes))
+        || !TEST_mem_eq(buf, numbytes, msg, msglen)
+        || !TEST_true(SSL_write_ex(serverquic, msg, msglen, &numbytes)))
         goto err;
 
-    ossl_quic_tserver_tick(qtserv);
+    SSL_handle_events(listener);
     SSL_handle_events(clientquic);
 
     if (!TEST_true(SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes))
@@ -1513,14 +1614,15 @@ static int test_client_auth(int idx)
         || !TEST_mem_eq(buf, numbytes, msg, msglen))
         goto err;
 
-    if (!TEST_true(qtest_shutdown(qtserv, clientquic)))
+    if (!TEST_true(qtest_shutdown_ssl(listener, clientquic)))
         goto err;
 
     testresult = 1;
 
 err:
     SSL_free(clientquic);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_CTX_free(sctx);
     SSL_CTX_free(cctx);
 
@@ -1535,8 +1637,7 @@ err:
 static int test_alpn(int idx)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     int ret;
 
@@ -1548,10 +1649,10 @@ static int test_alpn(int idx)
         goto err;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv,
+            &listener,
             &clientquic, NULL, NULL)))
         goto err;
 
@@ -1574,13 +1675,15 @@ static int test_alpn(int idx)
     } else {
         /* ALPN was provided so we expect the connection to succeed */
         if (!TEST_int_eq(SSL_get_error(clientquic, ret), SSL_ERROR_WANT_READ)
-            || !TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+            || !TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+                &serverquic)))
             goto err;
     }
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
 
@@ -1593,17 +1696,17 @@ err:
 static int test_get_shutdown(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv, &clientquic,
+            &listener, &clientquic,
             NULL, NULL))
-        || !TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+        || !TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     if (!TEST_int_eq(SSL_get_shutdown(clientquic), 0))
@@ -1616,7 +1719,7 @@ static int test_get_shutdown(void)
         goto err;
 
     do {
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
         qtest_add_time(100);
     } while (SSL_shutdown(clientquic) == 0);
 
@@ -1626,7 +1729,8 @@ static int test_get_shutdown(void)
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
 
@@ -1635,13 +1739,125 @@ err:
 
 #define MAX_LOOPS 2000
 
+/* Deliver every queued server datagram through the public injection API. */
+static int inject_server_datagrams(SSL *client, BIO *network)
+{
+    unsigned char buf[UINT16_MAX];
+
+    while (BIO_pending(network) > 0) {
+        BIO_MSG msg = { 0 };
+        size_t processed;
+
+        msg.data = buf;
+        msg.data_len = sizeof(buf);
+        if (!TEST_true(BIO_recvmmsg(network, &msg, sizeof(msg), 1, 0,
+                &processed))
+            || !TEST_size_t_eq(processed, 1)
+            || !TEST_true(SSL_inject_net_dgram(client, buf, msg.data_len,
+                NULL, NULL)))
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Inject the handshake, application data and FIN with the client rbio idle.
+ * Run with a regular client, a thread-assisted client, and a thread-assisted
+ * client with fake time.
+ */
+static int test_inject_net_dgram(int idx)
+{
+    const SSL_METHOD *method = OSSL_QUIC_client_method();
+    SSL_CTX *cctx = NULL;
+    SSL *client = NULL, *listener = NULL, *server = NULL;
+    BIO *network, *idle;
+    static const char msg[] = "Injected stream data";
+    unsigned char buf[sizeof(msg)];
+    size_t n, received = 0;
+    int i, rc, err, connected = 0, result = 0;
+    int flags = idx == 2 ? QTEST_FLAG_FAKE_TIME : 0;
+
+    if (idx != 0) {
+#if defined(OPENSSL_NO_QUIC_THREAD_ASSIST) || !defined(OPENSSL_THREADS)
+        TEST_skip("thread-assisted mode not available");
+        return 1;
+#else
+        method = OSSL_QUIC_client_thread_method();
+#endif
+    }
+
+    if (!TEST_ptr(cctx = SSL_CTX_new_ex(libctx, NULL, method))
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL,
+            cert, privkey, flags, &listener, &client, NULL, NULL))
+        || !TEST_ptr(network = SSL_get_wbio(client))
+        || !TEST_ptr(idle = BIO_new(BIO_s_dgram_mem())))
+        goto end;
+
+    /* The client still sends on the pair. The test alone reads its replies. */
+    SSL_set0_rbio(client, idle);
+
+    for (i = 0; i < MAX_LOOPS; i++) {
+        if (!connected) {
+            rc = SSL_connect(client);
+            if (rc == 1)
+                connected = 1;
+            else if (!TEST_int_eq(SSL_get_error(client, rc), SSL_ERROR_WANT_READ))
+                goto end;
+        }
+        if (!TEST_true(SSL_handle_events(listener))
+            || !inject_server_datagrams(client, network))
+            goto end;
+        if (server == NULL)
+            server = SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK);
+        if (connected && server != NULL)
+            break;
+        qtest_add_time(1);
+    }
+
+    if (!TEST_true(connected) || !TEST_ptr(server)
+        || !TEST_true(SSL_write_ex2(server, msg, sizeof(msg) - 1,
+            SSL_WRITE_FLAG_CONCLUDE, &n))
+        || !TEST_size_t_eq(n, sizeof(msg) - 1))
+        goto end;
+
+    for (i = 0; i < MAX_LOOPS; i++) {
+        if (!TEST_true(SSL_handle_events(listener))
+            || !inject_server_datagrams(client, network))
+            goto end;
+        rc = SSL_read_ex(client, buf + received, sizeof(buf) - received, &n);
+        if (rc == 1) {
+            received += n;
+            if (!TEST_size_t_lt(received, sizeof(buf)))
+                goto end;
+        } else {
+            err = SSL_get_error(client, rc);
+            if (err == SSL_ERROR_ZERO_RETURN)
+                break;
+            if (!TEST_int_eq(err, SSL_ERROR_WANT_READ))
+                goto end;
+        }
+        qtest_add_time(1);
+    }
+
+    if (!TEST_int_lt(i, MAX_LOOPS)
+        || !TEST_mem_eq(buf, received, msg, sizeof(msg) - 1))
+        goto end;
+    result = 1;
+end:
+    SSL_free(server);
+    SSL_free(listener);
+    SSL_free(client);
+    SSL_CTX_free(cctx);
+    return result;
+}
+
 /*
  * Keep retrying SSL_read_ex until it succeeds or we give up. Accept a stream
  * if we don't already have one
  */
 static int unreliable_client_read(SSL *clientquic, SSL **stream, void *buf,
     size_t buflen, size_t *readbytes,
-    QUIC_TSERVER *qtserv)
+    SSL *listener)
 {
     int abortctr;
 
@@ -1658,17 +1874,17 @@ static int unreliable_client_read(SSL *clientquic, SSL **stream, void *buf,
             if (!TEST_int_eq(SSL_get_error(*stream, 0), SSL_ERROR_WANT_READ))
                 return 0;
         }
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
         qtest_add_time(1);
-        qtest_wait_for_timeout(clientquic, qtserv);
+        qtest_wait_for_timeout_ssl(clientquic, listener);
     }
 
     TEST_error("No progress made");
     return 0;
 }
 
-/* Keep retrying ossl_quic_tserver_read until it succeeds or we give up */
-static int unreliable_server_read(QUIC_TSERVER *qtserv, uint64_t sid,
+/* Keep retrying SSL_read_ex on a server stream until it succeeds or we give up */
+static int unreliable_server_read(SSL *listener, SSL *sstream,
     void *buf, size_t buflen, size_t *readbytes,
     SSL *clientquic)
 {
@@ -1676,13 +1892,13 @@ static int unreliable_server_read(QUIC_TSERVER *qtserv, uint64_t sid,
 
     /* We just do this in a loop with a sleep for simplicity */
     for (abortctr = 0; abortctr < MAX_LOOPS; abortctr++) {
-        if (ossl_quic_tserver_read(qtserv, sid, buf, buflen, readbytes)
+        if (SSL_read_ex(sstream, buf, buflen, readbytes)
             && *readbytes > 1)
             return 1;
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
         SSL_handle_events(clientquic);
         qtest_add_time(1);
-        qtest_wait_for_timeout(clientquic, qtserv);
+        qtest_wait_for_timeout_ssl(clientquic, listener);
     }
 
     TEST_error("No progress made");
@@ -1701,9 +1917,8 @@ static int test_noisy_dgram(int idx)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
     SSL *clientquic = NULL, *stream[2] = { NULL, NULL };
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *listener = NULL, *serverquic = NULL, *sstream[2] = { NULL, NULL };
     int testresult = 0;
-    uint64_t sid = 0;
     char *msg = "Hello world!";
     size_t msglen = strlen(msg), written, readbytes, i, j;
     unsigned char buf[80];
@@ -1714,13 +1929,14 @@ static int test_noisy_dgram(int idx)
         flags |= QTEST_FLAG_PACKET_SPLIT;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey, flags,
-            &qtserv,
+            &listener,
             &clientquic, &fault, NULL)))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     if (!TEST_true(SSL_set_incoming_stream_policy(clientquic,
@@ -1731,9 +1947,9 @@ static int test_noisy_dgram(int idx)
         goto err;
 
     for (j = 0; j < 2; j++) {
-        if (!TEST_true(ossl_quic_tserver_stream_new(qtserv, 0, &sid)))
+        if (!TEST_ptr(sstream[j] = SSL_new_stream(serverquic, 0)))
             goto err;
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
         qtest_add_time(1);
 
         /*
@@ -1742,12 +1958,10 @@ static int test_noisy_dgram(int idx)
          * we are sending enough datagrams for problems to be noticed.
          */
         for (i = 0; i < 20; i++) {
-            if (!TEST_true(ossl_quic_tserver_write(qtserv, sid,
-                    (unsigned char *)msg, msglen,
-                    &written))
+            if (!TEST_true(SSL_write_ex(sstream[j], msg, msglen, &written))
                 || !TEST_size_t_eq(msglen, written))
                 goto err;
-            ossl_quic_tserver_tick(qtserv);
+            SSL_handle_events(listener);
             qtest_add_time(1);
 
             /*
@@ -1757,7 +1971,7 @@ static int test_noisy_dgram(int idx)
              */
             if (!TEST_true(unreliable_client_read(clientquic, &stream[j], buf,
                     sizeof(buf), &readbytes,
-                    qtserv))
+                    listener))
                 || !TEST_mem_eq(msg, msglen, buf, readbytes))
                 goto err;
         }
@@ -1769,7 +1983,7 @@ static int test_noisy_dgram(int idx)
                 || !TEST_size_t_eq(msglen, written))
                 goto err;
 
-            ossl_quic_tserver_tick(qtserv);
+            SSL_handle_events(listener);
             qtest_add_time(1);
 
             /*
@@ -1777,8 +1991,8 @@ static int test_noisy_dgram(int idx)
              * need to be retried - so we use unreliable_server_read() to
              * handle that
              */
-            if (!TEST_true(unreliable_server_read(qtserv, sid, buf, sizeof(buf),
-                    &readbytes, clientquic))
+            if (!TEST_true(unreliable_server_read(listener, sstream[j], buf,
+                    sizeof(buf), &readbytes, clientquic))
                 || !TEST_mem_eq(msg, msglen, buf, readbytes))
                 goto err;
         }
@@ -1786,7 +2000,10 @@ static int test_noisy_dgram(int idx)
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(sstream[0]);
+    SSL_free(sstream[1]);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(stream[0]);
     SSL_free(stream[1]);
     SSL_free(clientquic);
@@ -1806,8 +2023,7 @@ err:
 static int test_bw_limit(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     unsigned char *msg = NULL, *recvbuf = NULL;
     size_t sendlen = TEST_TRANSFER_DATA_SIZE;
@@ -1818,9 +2034,9 @@ static int test_bw_limit(void)
     uint64_t real_bw;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey, flags,
-            &qtserv,
+            &listener,
             &clientquic, &fault, NULL)))
         goto err;
 
@@ -1832,7 +2048,8 @@ static int test_bw_limit(void)
     if (!TEST_true(qtest_fault_set_bw_limit(fault, 1000, 1000, 0)))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     qtest_start_stopwatch();
@@ -1856,7 +2073,7 @@ static int test_bw_limit(void)
             SSL_handle_events(clientquic);
         }
 
-        if (ossl_quic_tserver_read(qtserv, 0, recvbuf,
+        if (SSL_read_ex(serverquic, recvbuf,
                 recvlen > TEST_SINGLE_WRITE_SIZE ? TEST_SINGLE_WRITE_SIZE
                                                  : recvlen,
                 &readbytes)
@@ -1866,7 +2083,7 @@ static int test_bw_limit(void)
         } else {
             TEST_info("No progress on recv: %zu", recvlen);
         }
-        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(listener);
     }
     real_bw = TEST_TRANSFER_DATA_SIZE / qtest_get_stopwatch_time();
 
@@ -1880,7 +2097,8 @@ static int test_bw_limit(void)
 err:
     OPENSSL_free(msg);
     OPENSSL_free(recvbuf);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
     qtest_fault_free(fault);
@@ -2339,8 +2557,7 @@ static int test_tparam(int idx)
 {
     int testresult = 0;
     SSL_CTX *c_ctx = NULL;
-    SSL *c_ssl = NULL;
-    QUIC_TSERVER *s = NULL;
+    SSL *c_ssl = NULL, *listener = NULL, *s_ssl = NULL;
     QTEST_FAULT *qtf = NULL;
     struct tparam_ctx ctx = { 0 };
 
@@ -2349,8 +2566,8 @@ static int test_tparam(int idx)
     if (!TEST_ptr(c_ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_objects(libctx, c_ctx, NULL, cert,
-            privkey, 0, &s,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, c_ctx, NULL, cert,
+            privkey, 0, &listener,
             &c_ssl, &qtf, NULL)))
         goto err;
 
@@ -2358,7 +2575,7 @@ static int test_tparam(int idx)
             &ctx)))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_connection_ex(s, c_ssl,
+    if (!TEST_true(qtest_create_quic_connection_ssl_ex(listener, c_ssl, &s_ssl,
             ctx.t->expect_fail != NULL)))
         goto err;
 
@@ -2393,7 +2610,8 @@ err:
                 (unsigned long long)ctx.t->id, ctx.t->op, ctx.t->buf_len);
     }
 
-    ossl_quic_tserver_free(s);
+    SSL_free(s_ssl);
+    SSL_free(listener);
     SSL_free(c_ssl);
     SSL_CTX_free(c_ctx);
     qtest_fault_free(qtf);
@@ -2423,8 +2641,7 @@ static int new_session_cb(SSL *ssl, SSL_SESSION *sess)
 static int test_session_cb(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
 
     if (!TEST_ptr(cctx))
@@ -2435,14 +2652,15 @@ static int test_session_cb(void)
     SSL_CTX_sess_set_new_cb(cctx, new_session_cb);
     SSL_CTX_set_session_cache_mode(cctx, SSL_SESS_CACHE_CLIENT);
 
-    if (!TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv, &clientquic,
+            &listener, &clientquic,
             NULL, NULL)))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     /* Process the pending NewSessionTickets */
@@ -2463,7 +2681,8 @@ static int test_session_cb(void)
     testresult = 1;
 err:
     cbssl = NULL;
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
 
@@ -2637,16 +2856,15 @@ err:
 static int test_early_ticks(void)
 {
     SSL_CTX *cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     int testresult = 0;
     struct timeval tv;
     int inf = 0;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, NULL, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL, cert,
             privkey, QTEST_FLAG_FAKE_TIME,
-            &qtserv,
+            &listener,
             &clientquic, NULL, NULL)))
         goto err;
 
@@ -2667,7 +2885,8 @@ static int test_early_ticks(void)
     if (!TEST_true(SSL_in_before(clientquic)))
         goto err;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
 
     if (!TEST_false(SSL_in_before(clientquic)))
@@ -2677,7 +2896,8 @@ static int test_early_ticks(void)
 err:
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     return testresult;
 }
 
@@ -2801,6 +3021,81 @@ static int qc_init(SSL *qconn, BIO_ADDR *dst_addr)
 
     return 1;
 }
+
+#if !defined(OPENSSL_NO_DEPRECATED_3_0)
+/** @brief Set until rand_fail_bytes() has failed the 32-byte key request */
+static int rand_fail_key_once;
+
+/**
+ * @brief RAND_METHOD bytes() callback that fails the token key request once.
+ * RAND_bytes() returns -1 when a RAND_METHOD fails it.
+ * @param buf buffer to fill with random bytes
+ * @param num number of bytes requested
+ * @returns -1 for the first 32-byte request while rand_fail_key_once is set,
+ * otherwise the result of EVP_RAND_generate() on the test's library context
+ */
+static int rand_fail_bytes(unsigned char *buf, int num)
+{
+    if (num == 32 && rand_fail_key_once) {
+        rand_fail_key_once = 0;
+        return -1;
+    }
+    /* The test's library context, not the global one (null provider) */
+    return EVP_RAND_generate(RAND_get0_public(libctx), buf, num, 0, 0, NULL, 0);
+}
+
+static int rand_fail_status(void)
+{
+    return 1;
+}
+
+/**
+ * @brief Check that a listener fails when its token key cannot be generated.
+ * A listener must not come up when the random key encrypting its address
+ * validation tokens could not be generated: RAND_priv_bytes_ex() failing
+ * with -1 left the key as uninitialised memory, so anyone able to guess it
+ * could forge tokens.
+ * @returns 1 if the test passed, 0 otherwise
+ */
+static int test_listener_token_key_rand_failure(void)
+{
+    RAND_METHOD meth = { NULL, rand_fail_bytes, NULL, NULL, rand_fail_bytes,
+        rand_fail_status };
+    const RAND_METHOD *saved = RAND_get_rand_method();
+    SSL_CTX *sctx = NULL;
+    SSL *qlistener = NULL;
+    BIO *lbio = NULL, *pbio = NULL;
+    int testresult = 0, listened = 0;
+
+    if (!TEST_ptr(saved)
+        || !TEST_ptr(sctx = create_server_ctx())
+        || !TEST_true(BIO_new_bio_dgram_pair(&lbio, 0, &pbio, 0))
+        || !TEST_true(RAND_set_rand_method(&meth)))
+        goto err;
+
+    rand_fail_key_once = 1;
+    qlistener = SSL_new_listener(sctx, 0);
+    if (qlistener != NULL) {
+        SSL_set_bio(qlistener, lbio, lbio);
+        lbio = NULL;
+        listened = SSL_listen(qlistener);
+    }
+    /* The key request failed, and so did the listener */
+    if (!TEST_false(rand_fail_key_once)
+        || !TEST_false(listened))
+        goto err;
+
+    testresult = 1;
+err:
+    RAND_set_rand_method(saved);
+    ERR_clear_error();
+    SSL_free(qlistener);
+    BIO_free(lbio);
+    BIO_free(pbio);
+    SSL_CTX_free(sctx);
+    return testresult;
+}
+#endif /* !defined(OPENSSL_NO_DEPRECATED_3_0) */
 
 static int test_ssl_new_from_listener(void)
 {
@@ -4688,22 +4983,159 @@ err:
 }
 
 /*
- * Streams rejected by the incoming stream policy are never placed on the accept
- * queue. Check that they are still garbage collected and that the peer is
- * granted credit for another stream, so that a peer which keeps opening streams
- * neither grows the stream map without bound nor exhausts its stream limit.
+ * Streams which the application can no longer use must eventually be garbage
+ * collected and the peer granted credit for another stream, so that a peer
+ * which keeps opening streams neither grows the stream map without bound nor
+ * exhausts its stream limit.
+ *
+ * Test 0: The incoming stream policy rejects each stream, and the peer has
+ *         written data on it.
+ * Test 1: The incoming stream policy rejects each stream, and the peer resets
+ *         it without writing any data. The RESET_STREAM frame both creates and
+ *         resets the stream, so no STOP_SENDING frame is ever sent for it.
+ * Test 2: Each stream is accepted, read to the end and freed by the
+ *         application.
  */
-static int test_reject_stream_gc(void)
+static int test_stream_gc(int idx)
 {
     /* Comfortably more than the default initial stream limit of 100. */
     static const int num_streams = 250;
     SSL_CTX *cctx = NULL, *sctx = NULL;
     SSL *clientssl = NULL, *serverssl = NULL, *qlistener = NULL;
-    SSL *streamssl = NULL;
+    SSL *streamssl = NULL, *cstream = NULL;
     QUIC_CHANNEL *ch;
     QUIC_STREAM_MAP *qsm;
-    size_t written = 0;
-    int testresult = 0, ret, i;
+    uint64_t stream_flags = (idx == 0) ? 0 : SSL_STREAM_FLAG_UNI;
+    int policy = (idx == 2) ? SSL_INCOMING_STREAM_POLICY_ACCEPT
+                            : SSL_INCOMING_STREAM_POLICY_REJECT;
+    unsigned char buf[16];
+    size_t written = 0, readbytes = 0;
+    int testresult = 0, ret, i, j;
+
+    if (!TEST_ptr(sctx = create_server_ctx())
+        || !TEST_ptr(cctx = create_client_ctx())
+        || !create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl))
+        goto err;
+
+    for (i = 0; i < 2; i++) {
+        ret = SSL_connect(clientssl);
+        if (!TEST_int_le(ret, 0)
+            || !TEST_int_eq(SSL_get_error(clientssl, ret),
+                SSL_ERROR_WANT_READ))
+            goto err;
+        SSL_handle_events(qlistener);
+    }
+
+    if (!TEST_ptr(serverssl = SSL_accept_connection(qlistener, 0))
+        || !TEST_true(create_bare_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE, 0, 0))
+        || !TEST_true(SSL_set_incoming_stream_policy(clientssl, policy, 42))
+        || !TEST_ptr(ch = ossl_quic_conn_get_channel(clientssl)))
+        goto err;
+
+    qsm = ossl_quic_channel_get_qsm(ch);
+
+    for (i = 0; i < num_streams; i++) {
+        if (!TEST_ptr(streamssl = SSL_new_stream(serverssl, stream_flags)))
+            goto err;
+
+        switch (idx) {
+        case 0:
+            if (!TEST_true(SSL_write_ex(streamssl, "x", 1, &written)))
+                goto err;
+            break;
+        case 1:
+            if (!TEST_true(SSL_stream_reset(streamssl, NULL, 0)))
+                goto err;
+            break;
+        default:
+            if (!TEST_true(SSL_write_ex(streamssl, "x", 1, &written))
+                || !TEST_true(SSL_stream_conclude(streamssl, 0)))
+                goto err;
+            break;
+        }
+        SSL_free(streamssl);
+        streamssl = NULL;
+
+        /*
+         * Let the client process the stream and the server pick up both the
+         * resulting frames and the MAX_STREAMS credit they release.
+         */
+        if (!TEST_int_eq(SSL_handle_events(clientssl), 1)
+            || !TEST_int_eq(SSL_handle_events(serverssl), 1)
+            || !TEST_int_eq(SSL_handle_events(clientssl), 1))
+            goto err;
+
+        if (idx != 2)
+            continue;
+
+        /* Accept the stream, read it to the end and free it. */
+        if (!TEST_ptr(cstream = SSL_accept_stream(clientssl,
+                          SSL_ACCEPT_STREAM_NO_BLOCK)))
+            goto err;
+
+        for (j = 0;; j++) {
+            if (!TEST_int_lt(j, 10))
+                goto err;
+            if (SSL_read_ex(cstream, buf, sizeof(buf), &readbytes))
+                continue;
+            if (SSL_get_error(cstream, 0) == SSL_ERROR_ZERO_RETURN)
+                break;
+            if (!TEST_int_eq(SSL_get_error(cstream, 0), SSL_ERROR_WANT_READ)
+                || !TEST_int_eq(SSL_handle_events(serverssl), 1)
+                || !TEST_int_eq(SSL_handle_events(clientssl), 1))
+                goto err;
+        }
+        SSL_free(cstream);
+        cstream = NULL;
+
+        if (!TEST_int_eq(SSL_handle_events(clientssl), 1)
+            || !TEST_int_eq(SSL_handle_events(serverssl), 1)
+            || !TEST_int_eq(SSL_handle_events(clientssl), 1))
+            goto err;
+    }
+
+    /*
+     * Every stream should have been collected by now, so the map must not have
+     * grown in proportion to the number of streams opened.
+     */
+    if (!TEST_size_t_lt(OPENSSL_LH_num_items((OPENSSL_LHASH *)qsm->map),
+            (size_t)num_streams / 10)
+        || !TEST_size_t_eq(SSL_get_accept_stream_queue_len(clientssl), 0))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(cstream);
+    SSL_free(streamssl);
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_free(qlistener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * A deleted bidirectional stream whose receive part is terminal must not be
+ * garbage collected while its send part still has data which the peer has not
+ * acknowledged. Here the application reads the stream to the end, then writes
+ * to it, concludes it and frees it before that data has been sent.
+ */
+static int test_stream_gc_send_active(void)
+{
+    static const unsigned char msg[] = "sent after the receive part is terminal";
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *serverssl = NULL, *qlistener = NULL;
+    SSL *sstream = NULL, *cstream = NULL;
+    QUIC_CHANNEL *ch;
+    QUIC_STREAM_MAP *qsm;
+    QUIC_STREAM *qs;
+    unsigned char buf[sizeof(msg) + 16];
+    size_t written = 0, readbytes = 0, total = 0;
+    uint64_t sid;
+    int testresult = 0, ret, i, eof = 0;
 
     if (!TEST_ptr(sctx = create_server_ctx())
         || !TEST_ptr(cctx = create_client_ctx())
@@ -4723,44 +5155,283 @@ static int test_reject_stream_gc(void)
         || !TEST_true(create_bare_ssl_connection(serverssl, clientssl,
             SSL_ERROR_NONE, 0, 0))
         || !TEST_true(SSL_set_incoming_stream_policy(clientssl,
-            SSL_INCOMING_STREAM_POLICY_REJECT, 42))
+            SSL_INCOMING_STREAM_POLICY_ACCEPT, 0))
         || !TEST_ptr(ch = ossl_quic_conn_get_channel(clientssl)))
         goto err;
 
     qsm = ossl_quic_channel_get_qsm(ch);
 
-    for (i = 0; i < num_streams; i++) {
-        if (!TEST_ptr(streamssl = SSL_new_stream(serverssl, 0))
-            || !TEST_true(SSL_write_ex(streamssl, "x", 1, &written)))
-            goto err;
-        SSL_free(streamssl);
-        streamssl = NULL;
+    /* The server opens a bidirectional stream, writes to it and concludes. */
+    if (!TEST_ptr(sstream = SSL_new_stream(serverssl, 0))
+        || !TEST_true(SSL_write_ex(sstream, "x", 1, &written))
+        || !TEST_true(SSL_stream_conclude(sstream, 0))
+        || !TEST_int_eq(SSL_handle_events(serverssl), 1)
+        || !TEST_int_eq(SSL_handle_events(clientssl), 1)
+        || !TEST_ptr(cstream = SSL_accept_stream(clientssl,
+                         SSL_ACCEPT_STREAM_NO_BLOCK)))
+        goto err;
 
-        /*
-         * Let the client reject the stream and the server pick up both the
-         * resulting frames and the MAX_STREAMS credit they release.
-         */
-        if (!TEST_int_eq(SSL_handle_events(clientssl), 1)
+    /* The client reads it to the end, so its receive part is terminal. */
+    for (i = 0;; i++) {
+        if (!TEST_int_lt(i, 10))
+            goto err;
+        if (SSL_read_ex(cstream, buf, sizeof(buf), &readbytes))
+            continue;
+        if (SSL_get_error(cstream, 0) == SSL_ERROR_ZERO_RETURN)
+            break;
+        if (!TEST_int_eq(SSL_get_error(cstream, 0), SSL_ERROR_WANT_READ)
             || !TEST_int_eq(SSL_handle_events(serverssl), 1)
             || !TEST_int_eq(SSL_handle_events(clientssl), 1))
             goto err;
     }
 
+    /* Write, conclude and free the stream while the data is still pending. */
+    sid = SSL_get_stream_id(cstream);
+    if (!TEST_true(SSL_write_ex(cstream, msg, sizeof(msg), &written))
+        || !TEST_size_t_eq(written, sizeof(msg))
+        || !TEST_true(SSL_stream_conclude(cstream, 0)))
+        goto err;
+    SSL_free(cstream);
+    cstream = NULL;
+
     /*
-     * Every rejected stream should have been collected by now, so the map must
-     * not have grown in proportion to the number of streams opened.
+     * The stream is deleted and its receive part is terminal, but the peer has
+     * not acknowledged the data yet, so it must not be collected.
      */
-    if (!TEST_size_t_lt(OPENSSL_LH_num_items((OPENSSL_LHASH *)qsm->map),
-            (size_t)num_streams / 10)
-        || !TEST_size_t_eq(SSL_get_accept_stream_queue_len(clientssl), 0))
+    if (!TEST_ptr(qs = ossl_quic_stream_map_get_by_id(qsm, sid))
+        || !TEST_true(qs->deleted)
+        || !TEST_int_eq(qs->recv_state, QUIC_RSTREAM_STATE_DATA_READ)
+        || !TEST_true(qs->send_state == QUIC_SSTREAM_STATE_SEND
+            || qs->send_state == QUIC_SSTREAM_STATE_DATA_SENT)
+        || !TEST_false(qs->ready_for_gc))
+        goto err;
+
+    /* Sent, but still not acknowledged: the stream must remain. */
+    if (!TEST_int_eq(SSL_handle_events(clientssl), 1)
+        || !TEST_ptr(qs = ossl_quic_stream_map_get_by_id(qsm, sid))
+        || !TEST_int_ne(qs->send_state, QUIC_SSTREAM_STATE_DATA_RECVD)
+        || !TEST_false(qs->ready_for_gc))
+        goto err;
+
+    /*
+     * The server receives all of the data and the FIN. Once the client has
+     * seen that acknowledged, the stream is collected.
+     */
+    for (i = 0; i < 1000; i++) {
+        if (!eof) {
+            if (SSL_read_ex(sstream, buf + total, sizeof(buf) - total,
+                    &readbytes))
+                total += readbytes;
+            else if (SSL_get_error(sstream, 0) == SSL_ERROR_ZERO_RETURN)
+                eof = 1;
+            else if (!TEST_int_eq(SSL_get_error(sstream, 0),
+                         SSL_ERROR_WANT_READ))
+                goto err;
+        }
+        if (eof && ossl_quic_stream_map_get_by_id(qsm, sid) == NULL)
+            break;
+        if (!TEST_int_eq(SSL_handle_events(serverssl), 1)
+            || !TEST_int_eq(SSL_handle_events(clientssl), 1))
+            goto err;
+        OSSL_sleep(1);
+    }
+
+    if (!TEST_true(eof)
+        || !TEST_mem_eq(buf, total, msg, sizeof(msg))
+        || !TEST_ptr_null(ossl_quic_stream_map_get_by_id(qsm, sid)))
         goto err;
 
     testresult = 1;
 err:
-    SSL_free(streamssl);
+    SSL_free(cstream);
+    SSL_free(sstream);
     SSL_free(serverssl);
     SSL_free(clientssl);
     SSL_free(qlistener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * Check SSL_net_read_desired() and SSL_net_write_desired() return the expected
+ * values for every object in the given list.
+ */
+static int check_net_desired(SSL **objs, size_t num_objs, int read_desired,
+    int write_desired)
+{
+    size_t i;
+
+    for (i = 0; i < num_objs; i++) {
+        if (!TEST_int_eq(SSL_net_read_desired(objs[i]), read_desired)
+            || !TEST_int_eq(SSL_net_write_desired(objs[i]), write_desired)) {
+            TEST_info("object %zu", i);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/*
+ * Process events on both connections until len bytes have been read from
+ * *rstream and neither side has datagrams queued for transmission. If *rstream
+ * is NULL it is accepted from rconn once the peer's data arrives.
+ */
+static int net_desired_drain(SSL *wconn, SSL *rconn, SSL **rstream,
+    size_t len)
+{
+    unsigned char buf[1024];
+    size_t total = 0, readbytes;
+    int i;
+
+    for (i = 0; i < 1000; i++) {
+        if (total == len
+            && !SSL_net_write_desired(wconn)
+            && !SSL_net_write_desired(rconn))
+            return 1;
+
+        SSL_handle_events(rconn);
+        if (*rstream == NULL)
+            *rstream = SSL_accept_stream(rconn, 0);
+        while (*rstream != NULL && total < len
+            && SSL_read_ex(*rstream, buf, sizeof(buf), &readbytes))
+            total += readbytes;
+        SSL_handle_events(wconn);
+    }
+
+    TEST_info("read %zu of %zu bytes", total, len);
+    return 0;
+}
+
+/*
+ * Test SSL_net_read_desired() and SSL_net_write_desired() on all classes of
+ * QUIC object: listeners, connections and streams. The datagram BIO pair is
+ * given small write buffers so that a burst of stream data cannot be written
+ * to the network all at once, which must be reflected by
+ * SSL_net_write_desired() until the peer has drained it.
+ */
+static int test_net_desired(void)
+{
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *serverssl = NULL, *qlistener = NULL;
+    SSL *cstream = NULL, *sstream = NULL;
+    SSL *client_objs[2], *server_objs[3];
+    BIO *cbio = NULL, *sbio = NULL;
+    BIO_ADDR *addr = NULL;
+    struct in_addr ina;
+    static unsigned char data[16384];
+    size_t written;
+    int testresult = 0, i;
+
+    ina.s_addr = htonl(0x1f000001);
+
+    if (!TEST_ptr(sctx = create_server_ctx())
+        || !TEST_ptr(cctx = create_client_ctx())
+        || !TEST_true(BIO_new_bio_dgram_pair(&cbio, 4096, &sbio, 4096))
+        || !TEST_ptr(addr = create_addr(&ina, 8040))
+        || !TEST_true(bio_addr_bind(sbio, addr)))
+        goto err;
+    addr = NULL;
+
+    qlistener = ql_create(sctx, sbio);
+    sbio = NULL;
+    if (!TEST_ptr(qlistener))
+        goto err;
+
+    /* A running listener wants to read but has nothing to write */
+    SSL_handle_events(qlistener);
+    if (!check_net_desired(&qlistener, 1, 1, 0))
+        goto err;
+
+    if (!TEST_ptr(clientssl = SSL_new(cctx))
+        || !check_net_desired(&clientssl, 1, 0, 0)
+        || !TEST_ptr(addr = create_addr(&ina, 8040))
+        || !TEST_true(bio_addr_bind(cbio, addr)))
+        goto err;
+    if (!TEST_true(qc_init(clientssl, addr))) {
+        addr = NULL;
+        goto err;
+    }
+    addr = NULL;
+    SSL_set_bio(clientssl, cbio, cbio);
+    cbio = NULL;
+
+    for (i = 0; i < 100 && serverssl == NULL; i++) {
+        if (!TEST_int_le(SSL_connect(clientssl), 0))
+            goto err;
+        SSL_handle_events(qlistener);
+        serverssl = SSL_accept_connection(qlistener, 0);
+    }
+
+    if (!TEST_ptr(serverssl)
+        || !TEST_true(create_bare_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE, 0, 0))
+        || !TEST_true(SSL_set_default_stream_mode(clientssl,
+            SSL_DEFAULT_STREAM_MODE_NONE))
+        || !TEST_true(SSL_set_default_stream_mode(serverssl,
+            SSL_DEFAULT_STREAM_MODE_NONE))
+        || !TEST_true(SSL_set_incoming_stream_policy(serverssl,
+            SSL_INCOMING_STREAM_POLICY_ACCEPT, 0))
+        || !TEST_ptr(cstream = SSL_new_stream(clientssl, 0))
+        || !TEST_true(net_desired_drain(clientssl, serverssl, &sstream, 0)))
+        goto err;
+
+    client_objs[0] = clientssl;
+    client_objs[1] = cstream;
+
+    /* Connected and idle: wants to read, nothing to write */
+    if (!check_net_desired(client_objs, OSSL_NELEM(client_objs), 1, 0))
+        goto err;
+
+    /*
+     * Write more than fits in the client's network write buffer. The excess
+     * stays queued, so the client must now want to write.
+     */
+    if (!TEST_true(SSL_write_ex(cstream, data, sizeof(data), &written))
+        || !TEST_size_t_eq(written, sizeof(data))
+        || !check_net_desired(client_objs, OSSL_NELEM(client_objs), 1, 1))
+        goto err;
+
+    /* Once the server has consumed everything the client no longer wants to write */
+    if (!TEST_true(net_desired_drain(clientssl, serverssl, &sstream,
+            sizeof(data)))
+        || !check_net_desired(client_objs, OSSL_NELEM(client_objs), 1, 0))
+        goto err;
+
+    /*
+     * The server connection and stream share the listener's reactor, so all
+     * three must report the same state.
+     */
+    server_objs[0] = qlistener;
+    server_objs[1] = serverssl;
+    server_objs[2] = sstream;
+
+    if (!check_net_desired(server_objs, OSSL_NELEM(server_objs), 1, 0))
+        goto err;
+
+    if (!TEST_true(SSL_write_ex(sstream, data, sizeof(data), &written))
+        || !TEST_size_t_eq(written, sizeof(data))
+        || !check_net_desired(server_objs, OSSL_NELEM(server_objs), 1, 1))
+        goto err;
+
+    if (!TEST_true(net_desired_drain(serverssl, clientssl, &cstream,
+            sizeof(data)))
+        || !check_net_desired(server_objs, OSSL_NELEM(server_objs), 1, 0)
+        || !check_net_desired(client_objs, OSSL_NELEM(client_objs), 1, 0))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(sstream);
+    SSL_free(cstream);
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_free(qlistener);
+    BIO_free(cbio);
+    BIO_free(sbio);
+    BIO_ADDR_free(addr);
     SSL_CTX_free(sctx);
     SSL_CTX_free(cctx);
 
@@ -5332,10 +6003,9 @@ static int test_ech(int idx)
     return 1;
 #else
     SSL_CTX *cctx = NULL, *sctx = NULL;
-    SSL *clientquic = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     char *rinner = NULL, *router = NULL;
     const char *inner = "inner.example.com";
-    QUIC_TSERVER *qtserv = NULL;
     int testresult = 0;
     /* p256 ech key pair with public name server.example */
     const char echpem[] = "-----BEGIN PRIVATE KEY-----\n"
@@ -5371,7 +6041,7 @@ static int test_ech(int idx)
         goto err;
 
     cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
-    sctx = SSL_CTX_new_ex(libctx, NULL, TLS_method());
+    sctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_server_method());
     /* set OSSL_ECHSTORE for server */
     if (!TEST_ptr(sctx) || !TEST_true(SSL_CTX_set1_echstore(sctx, es)))
         goto err;
@@ -5384,10 +6054,10 @@ static int test_ech(int idx)
         goto err;
 
     if (!TEST_ptr(cctx)
-        || !TEST_true(qtest_create_quic_objects(libctx, cctx, sctx, cert,
+        || !TEST_true(qtest_create_quic_objects_ex(libctx, cctx, sctx, cert,
             privkey,
             QTEST_FLAG_FAKE_TIME,
-            &qtserv,
+            &listener,
             &clientquic, NULL, NULL)))
         goto err;
 
@@ -5397,7 +6067,8 @@ static int test_ech(int idx)
         || !TEST_true(SSL_set_tlsext_host_name(clientquic, inner)))
         goto err;
     /* we expect the connection to succeed */
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto err;
     SSL_set_verify_result(clientquic, X509_V_OK);
     if (!TEST_int_eq(SSL_ech_get1_status(clientquic, &rinner, &router),
@@ -5406,7 +6077,8 @@ static int test_ech(int idx)
 
     testresult = 1;
 err:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     OPENSSL_free(router);
     OPENSSL_free(rinner);
@@ -5422,8 +6094,7 @@ err:
 static int test_quic_resize_txe(void)
 {
     SSL_CTX *cctx = NULL;
-    SSL *clientquic = NULL;
-    QUIC_TSERVER *qtserv = NULL;
+    SSL *clientquic = NULL, *listener = NULL, *serverquic = NULL;
     QUIC_CHANNEL *ch = NULL;
     unsigned char msg[] = "resize test";
     unsigned char buf[sizeof(msg)];
@@ -5433,13 +6104,14 @@ static int test_quic_resize_txe(void)
     if (!TEST_ptr(cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())))
         goto end;
 
-    if (!TEST_true(qtest_create_quic_objects(libctx, cctx, NULL,
+    if (!TEST_true(qtest_create_quic_objects_ex(libctx, cctx, NULL,
             cert, privkey, 0,
-            &qtserv, &clientquic,
+            &listener, &clientquic,
             NULL, NULL)))
         goto end;
 
-    if (!TEST_true(qtest_create_quic_connection(qtserv, clientquic)))
+    if (!TEST_true(qtest_create_quic_connection_ssl(listener, clientquic,
+            &serverquic)))
         goto end;
 
     /*
@@ -5450,9 +6122,8 @@ static int test_quic_resize_txe(void)
         || !TEST_size_t_eq(numbytes, sizeof(msg)))
         goto end;
 
-    ossl_quic_tserver_tick(qtserv);
-    if (!TEST_true(ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf),
-            &numbytes)))
+    SSL_handle_events(listener);
+    if (!TEST_true(SSL_read_ex(serverquic, buf, sizeof(buf), &numbytes)))
         goto end;
 
     /*
@@ -5460,18 +6131,17 @@ static int test_quic_resize_txe(void)
      * (QUIC_MIN_INITIAL_DGRAM_LEN = 1200). All TXEs in the free list have
      * alloc_len = 1200, so the next write will trigger qtx_resize_txe.
      */
-    ch = ossl_quic_tserver_get_channel(qtserv);
+    ch = ossl_quic_conn_get_channel(serverquic);
     if (!TEST_true(ossl_qtx_set_mdpl(ch->qtx,
             QUIC_MIN_INITIAL_DGRAM_LEN + 250)))
         goto end;
 
     /* Trigger a server write: exercises qtx_resize_txe via qtx_reserve_txe */
-    if (!TEST_true(ossl_quic_tserver_write(qtserv, 0,
-            msg, sizeof(msg), &numbytes))
+    if (!TEST_true(SSL_write_ex(serverquic, msg, sizeof(msg), &numbytes))
         || !TEST_size_t_eq(numbytes, sizeof(msg)))
         goto end;
 
-    ossl_quic_tserver_tick(qtserv);
+    SSL_handle_events(listener);
     SSL_handle_events(clientquic);
 
     if (!TEST_true(SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes))
@@ -5480,7 +6150,8 @@ static int test_quic_resize_txe(void)
 
     ret = 1;
 end:
-    ossl_quic_tserver_free(qtserv);
+    SSL_free(serverquic);
+    SSL_free(listener);
     SSL_free(clientquic);
     SSL_CTX_free(cctx);
     return ret;
@@ -5632,8 +6303,127 @@ end:
     return testresult;
 }
 
+static int test_quic_set0_bio_leak(void)
+{
+    int testresult = 0;
+    unsigned int i;
+    SSL_CTX *ctx_client = NULL;
+    SSL_CTX *ctx_server = NULL;
+    SSL *ssl_c = NULL;
+    SSL *ssl_l = NULL;
+    SSL *ssl[2];
+    BIO *bio = NULL;
+
+    ctx_client = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method());
+    if (!TEST_ptr(ctx_client))
+        goto end;
+
+    ctx_server = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_server_method());
+    if (!TEST_ptr(ctx_server))
+        goto end;
+
+    ssl_c = SSL_new(ctx_client);
+    if (!TEST_ptr(ssl_c))
+        goto end;
+
+    ssl_l = SSL_new_listener(ctx_server, 0);
+    if (!TEST_ptr(ssl_l))
+        goto end;
+
+    bio = BIO_new(BIO_s_dgram_mem());
+    if (!TEST_ptr(bio))
+        goto end;
+
+    ssl[0] = ssl_c;
+    ssl[1] = ssl_l;
+
+    for (i = 0; i < 2; i++) {
+        /*
+         * obtain reference to bio and pass it to SSL as reader bio
+         */
+        if (!TEST_true(BIO_up_ref(bio)))
+            goto end;
+        SSL_set0_rbio(ssl[i], bio);
+
+        /*
+         * obtain reference to bio and pass it to SSL as writer bio
+         */
+        if (!TEST_true(BIO_up_ref(bio)))
+            goto end;
+        SSL_set0_wbio(ssl[i], bio);
+
+        /*
+         * try to trigger reference leak. Setting the same bio to
+         * ssl instance must free the reference to bio. The caller
+         * to SSL_set0_{r,w}bio() always looses ownership.
+         */
+        if (!TEST_true(BIO_up_ref(bio)))
+            goto end;
+        SSL_set0_rbio(ssl[i], bio);
+
+        if (!TEST_true(BIO_up_ref(bio)))
+            goto end;
+        SSL_set0_wbio(ssl[i], bio);
+    }
+
+    testresult = 1;
+
+end:
+    BIO_free(bio);
+    SSL_free(ssl_l);
+    SSL_free(ssl_c);
+    SSL_CTX_free(ctx_server);
+    SSL_CTX_free(ctx_client);
+
+    return testresult;
+}
+
 /***********************************************************************************/
 OPT_TEST_DECLARE_USAGE("provider config certsdir datadir\n")
+
+static int reject_pending_conn_cb(SSL_CTX *ctx, SSL *new_ssl, void *arg)
+{
+    ++*(int *)arg;
+    return 0;
+}
+
+/*
+ * Test that a listener whose new pending connection callback rejects every
+ * connection discards them without deadlocking.
+ */
+static int test_reject_pending_conn(void)
+{
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *listener = NULL;
+    int i, calls = 0, testresult = 0;
+
+    if (!TEST_true(create_quic_ctx_pair(libctx, &cctx, &sctx, cert, privkey)))
+        return 0;
+
+    SSL_CTX_set_new_pending_conn_cb(sctx, reject_pending_conn_cb, &calls);
+
+    if (!TEST_true(create_quic_conn_objects(cctx, sctx, &clientssl, &listener))
+        || !TEST_true(SSL_listen(listener)))
+        goto end;
+
+    for (i = 0; i < 10 && calls == 0; i++) {
+        if (!TEST_int_le(SSL_connect(clientssl), 0))
+            goto end;
+        SSL_handle_events(listener);
+    }
+
+    if (!TEST_int_gt(calls, 0)
+        || !TEST_size_t_eq(SSL_get_accept_connection_queue_len(listener), 0))
+        goto end;
+
+    testresult = 1;
+end:
+    SSL_free(clientssl);
+    SSL_free(listener);
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    return testresult;
+}
 
 int setup_tests(void)
 {
@@ -5705,6 +6495,7 @@ int setup_tests(void)
     ADD_TEST(test_fin_only_blocking);
     ADD_TEST(test_ciphersuites);
     ADD_TEST(test_cipher_find);
+    ADD_TEST(test_send_fatal_alert);
     ADD_TEST(test_version);
 #if defined(DO_SSL_TRACE_TEST)
     ADD_TEST(test_ssl_trace);
@@ -5721,9 +6512,11 @@ int setup_tests(void)
     ADD_TEST(test_back_pressure);
     ADD_TEST(test_multiple_dgrams);
     ADD_ALL_TESTS(test_non_io_retry, 2);
+    ADD_ALL_TESTS(test_blocking_quic_connect_failure, 2);
     ADD_TEST(test_quic_psk);
     ADD_ALL_TESTS(test_client_auth, 3);
     ADD_ALL_TESTS(test_alpn, 2);
+    ADD_ALL_TESTS(test_inject_net_dgram, 3);
     ADD_ALL_TESTS(test_noisy_dgram, 2);
     ADD_TEST(test_bw_limit);
     ADD_TEST(test_get_shutdown);
@@ -5734,6 +6527,9 @@ int setup_tests(void)
     ADD_TEST(test_early_ticks);
     ADD_TEST(test_ssl_new_from_listener);
     ADD_TEST(test_ssl_new_from_listener_user_ssl);
+#if !defined(OPENSSL_NO_DEPRECATED_3_0)
+    ADD_TEST(test_listener_token_key_rand_failure);
+#endif /* !defined(OPENSSL_NO_DEPRECATED_3_0) */
 #ifndef OPENSSL_NO_SSL_TRACE
     ADD_TEST(test_new_token);
 #endif
@@ -5746,7 +6542,9 @@ int setup_tests(void)
     ADD_ALL_TESTS(test_quic_version_neg_split_client_hello, 2);
     ADD_TEST(test_ssl_set_verify);
     ADD_TEST(test_accept_stream);
-    ADD_TEST(test_reject_stream_gc);
+    ADD_ALL_TESTS(test_stream_gc, 3);
+    ADD_TEST(test_stream_gc_send_active);
+    ADD_TEST(test_net_desired);
     ADD_TEST(test_client_hello_retry);
 #if OPENSSL_USE_IPV6
     ADD_TEST(test_quic_peer_addr_v6);
@@ -5758,6 +6556,8 @@ int setup_tests(void)
     ADD_TEST(test_quic_resize_txe);
     ADD_MFAIL_TEST(test_ssl_new_mfail);
     ADD_TEST(test_pending_limit);
+    ADD_TEST(test_reject_pending_conn);
+    ADD_TEST(test_quic_set0_bio_leak);
 
     return 1;
 err:

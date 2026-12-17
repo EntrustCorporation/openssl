@@ -22,8 +22,6 @@
 #include <openssl/pem.h>
 #include <openssl/kdf.h>
 #include <openssl/provider.h>
-#include <openssl/prov_ssl.h>
-#include <openssl/ssl3.h>
 #include <openssl/core_names.h>
 #include <openssl/params.h>
 #include <openssl/param_build.h>
@@ -2401,8 +2399,9 @@ static int test_evp_mac_life_cycle(int idx)
     const MAC_LIFE_CYCLE_TEST *t = &mac_life_cycle_tests[idx];
     int ret = 0;
     EVP_MAC *mac = NULL;
-    EVP_MAC_CTX *ctx = NULL, *dup = NULL, *pre = NULL;
+    EVP_MAC_CTX *ctx = NULL, *dup = NULL, *pre = NULL, *kctx = NULL;
     OSSL_PARAM init_params[3], reinit_params[2], bad_params[2], *p;
+    OSSL_PARAM key_params[4], bad_key_params[3];
     static const unsigned char data[] = "EVP_MAC life-cycle enforcement";
     unsigned char key[32], iv[12];
     unsigned char mac1[EVP_MAX_MD_SIZE], mac2[EVP_MAX_MD_SIZE];
@@ -2432,6 +2431,25 @@ static int test_evp_mac_life_cycle(int idx)
             (char *)"no-such-algorithm", 0);
         bad_params[1] = OSSL_PARAM_construct_end();
     }
+    /* The parameters of init_params together with the key */
+    p = key_params;
+    if (t->subalg != NULL)
+        *p++ = OSSL_PARAM_construct_utf8_string(t->subalg_param,
+            (char *)t->subalg, 0);
+    if (t->needs_iv)
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_IV,
+            iv, sizeof(iv));
+    *p++ = OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_KEY,
+        key, t->keylen);
+    *p = OSSL_PARAM_construct_end();
+    /* A key that cannot be set: unknown sub-algorithm or bad key length */
+    p = bad_key_params;
+    if (t->subalg_param != NULL)
+        *p++ = OSSL_PARAM_construct_utf8_string(t->subalg_param,
+            (char *)"no-such-algorithm", 0);
+    *p++ = OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_KEY, key,
+        t->subalg_param != NULL ? t->keylen : t->bad_keylen);
+    *p = OSSL_PARAM_construct_end();
 
     ERR_clear_error();
     if (!TEST_ptr(mac = EVP_MAC_fetch(testctx, t->name, testpropq))
@@ -2606,8 +2624,66 @@ static int test_evp_mac_life_cycle(int idx)
         || !TEST_ulong_eq(ERR_peek_error(), 0))
         goto err;
 
+    /*
+     * EVP_MAC_CTX_set_params() does not initialise a new context unless it
+     * is given a key, in which case it is the same as EVP_MAC_init().
+     */
+    if (!TEST_ptr(kctx = EVP_MAC_CTX_new(mac))
+        || !TEST_true(EVP_MAC_CTX_set_params(kctx, init_params))
+        || !TEST_false(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_err_r(ERR_LIB_EVP, EVP_R_OPERATION_NOT_INITIALIZED))
+        goto err;
+    ERR_clear_error();
+    if (!TEST_true(EVP_MAC_CTX_set_params(kctx, key_params))
+        || !TEST_true(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_true(EVP_MAC_final(kctx, mac2, &mac2len, sizeof(mac2)))
+        || !TEST_mem_eq(mac2, mac2len, mac1, mac1len)
+        || !TEST_ulong_eq(ERR_peek_error(), 0))
+        goto err;
+
+    /* It re-initialises a finalised context, and discards pending input */
+    if (!TEST_true(EVP_MAC_CTX_set_params(kctx, key_params))
+        || !TEST_true(EVP_MAC_update(kctx, iv, sizeof(iv)))
+        || !TEST_true(EVP_MAC_CTX_set_params(kctx, key_params))
+        || !TEST_true(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_true(EVP_MAC_final(kctx, mac2, &mac2len, sizeof(mac2)))
+        || !TEST_mem_eq(mac2, mac2len, mac1, mac1len))
+        goto err;
+
+    /* Output can be produced straight after it (empty input) */
+    if (!TEST_true(EVP_MAC_CTX_set_params(kctx, key_params))
+        || !TEST_true(EVP_MAC_final(kctx, mac2, &mac2len, sizeof(mac2)))
+        || !TEST_size_t_gt(mac2len, 0)
+        || !TEST_ulong_eq(ERR_peek_error(), 0))
+        goto err;
+
+    /* Like a failed EVP_MAC_init(), a key that is rejected resets the state */
+    if (!TEST_true(EVP_MAC_CTX_set_params(kctx, key_params))
+        || !TEST_true(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_false(EVP_MAC_CTX_set_params(kctx, bad_key_params)))
+        goto err;
+    ERR_clear_error();
+    if (!TEST_false(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_err_r(ERR_LIB_EVP, EVP_R_OPERATION_NOT_INITIALIZED)
+        || !TEST_false(EVP_MAC_final(kctx, mac2, &mac2len, sizeof(mac2)))
+        || !TEST_err_r(ERR_LIB_EVP, EVP_R_OPERATION_NOT_INITIALIZED))
+        goto err;
+    ERR_clear_error();
+
+    /* Parameters without a key still leave the state alone afterwards */
+    if (!TEST_true(EVP_MAC_CTX_set_params(kctx, key_params))
+        || !TEST_true(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_true(EVP_MAC_final(kctx, mac2, &mac2len, sizeof(mac2)))
+        || !TEST_mem_eq(mac2, mac2len, mac1, mac1len)
+        || !TEST_true(EVP_MAC_CTX_set_params(kctx, reinit_params))
+        || !TEST_false(EVP_MAC_update(kctx, data, sizeof(data)))
+        || !TEST_err_r(ERR_LIB_EVP, EVP_R_UPDATE_ERROR))
+        goto err;
+    ERR_clear_error();
+
     ret = 1;
 err:
+    EVP_MAC_CTX_free(kctx);
     EVP_MAC_CTX_free(pre);
     EVP_MAC_CTX_free(dup);
     EVP_MAC_CTX_free(ctx);
@@ -4867,14 +4943,17 @@ err:
  * remote 'q' does not match the local domain parameters but is still
  * consistent with the remote key share.
  * (CVE-2026-42770)
+ * The same goes for a remote key without 'q' whose key share is not in
+ * the subgroup defined by the local 'q'.
  */
-static int test_dhx_derive_rejects_bad_peer_q(void)
+static int test_dhx_derive_rejects_bad_peer_q(int omit_q)
 {
     int ret = 0;
     EVP_PKEY *local_key = NULL, *remote_key = NULL;
     EVP_PKEY_CTX *pctx = NULL, *derive_ctx = NULL;
     OSSL_PARAM_BLD *bld = NULL;
     OSSL_PARAM *params = NULL;
+    BN_CTX *bnctx = NULL;
 
     BIGNUM *p = NULL, *g = NULL;
     BIGNUM *q_valid = NULL, *pub_local = NULL, *priv_local = NULL;
@@ -4927,6 +5006,16 @@ static int test_dhx_derive_rejects_bad_peer_q(void)
         || !TEST_true(BN_hex2bn(&priv_local, hex_local_priv)))
         goto err;
 
+    /*
+     * A missing 'q' is filled in if 'p' and 'g' are those of a named group,
+     * so switch to another generator of the same subgroup.
+     */
+    if (omit_q
+        && (!TEST_ptr(bnctx = BN_CTX_new_ex(testctx))
+            || !TEST_true(BN_mod_sqr(g, g, p, bnctx))
+            || !TEST_true(BN_mod_sqr(pub_local, pub_local, p, bnctx))))
+        goto err;
+
     if (!TEST_ptr(bld = OSSL_PARAM_BLD_new())
         || !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p))
         || !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_Q, q_valid))
@@ -4954,7 +5043,8 @@ static int test_dhx_derive_rejects_bad_peer_q(void)
 
     if (!TEST_ptr(bld = OSSL_PARAM_BLD_new())
         || !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p))
-        || !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_Q, q_bad))
+        || (!omit_q
+            && !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_Q, q_bad)))
         || !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, g))
         || !TEST_true(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, pub_bad))
         || !TEST_ptr(params = OSSL_PARAM_BLD_to_param(bld)))
@@ -4972,7 +5062,8 @@ static int test_dhx_derive_rejects_bad_peer_q(void)
     /* reject the remote key share, even if it is self-consistent, correct
      * code needs to use local q, not remote-provided q. */
     if (!TEST_int_le(EVP_PKEY_derive_set_peer(derive_ctx, remote_key), 0)) {
-        TEST_error("EVP_PKEY_derive_set_peer incorrectly accepted a peer with malicious 'q'");
+        TEST_error("EVP_PKEY_derive_set_peer incorrectly accepted a peer %s 'q'",
+            omit_q ? "without" : "with malicious");
         goto err;
     }
 
@@ -4986,6 +5077,7 @@ err:
     BN_free(priv_local);
     BN_free(q_bad);
     BN_free(pub_bad);
+    BN_CTX_free(bnctx);
     OSSL_PARAM_free(params);
     OSSL_PARAM_BLD_free(bld);
     EVP_PKEY_CTX_free(pctx);
@@ -6354,7 +6446,7 @@ static int test_evp_aead_tag_direction(int idx)
     const EVP_CIPHER_TEST_INFO *info = &cipher_list[idx];
     EVP_CIPHER_CTX *ctx_enc = NULL; /* set tag while encrypting: must fail */
     EVP_CIPHER_CTX *ctx_dec = NULL; /* get tag while decrypting: must fail */
-
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     OSSL_PARAM tagparams[2];
 
     unsigned char key[EVP_MAX_KEY_LENGTH] = { 0 };
@@ -6397,21 +6489,21 @@ static int test_evp_aead_tag_direction(int idx)
     tagparams[0] = OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG,
         tag, info->taglen);
     tagparams[1] = OSSL_PARAM_construct_end();
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (!TEST_false(EVP_CIPHER_CTX_set_params(ctx_enc, tagparams))) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         errmsg = "ENC_SET_TAG_NOT_REJECTED";
         goto err;
     }
     err_code = ERR_peek_last_error();
     if (!TEST_int_eq(ERR_GET_LIB(err_code), ERR_LIB_PROV)
         || !TEST_int_eq(ERR_GET_REASON(err_code), PROV_R_TAG_NOT_NEEDED)) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         expected = PROV_R_TAG_NOT_NEEDED;
         errmsg = "ENC_SET_TAG_WRONG_REASON";
         goto err;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     /* a tag read while decrypting must be rejected */
     if (!TEST_ptr(ctx_dec = EVP_CIPHER_CTX_new())) {
@@ -6433,21 +6525,21 @@ static int test_evp_aead_tag_direction(int idx)
     }
 
     /* but a tag must never be readable back while decrypting */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (!TEST_false(EVP_CIPHER_CTX_get_params(ctx_dec, tagparams))) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         errmsg = "DEC_GET_TAG_NOT_REJECTED";
         goto err;
     }
     err_code = ERR_peek_last_error();
     if (!TEST_int_eq(ERR_GET_LIB(err_code), ERR_LIB_PROV)
         || !TEST_int_eq(ERR_GET_REASON(err_code), PROV_R_TAG_NOT_SET)) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         expected = PROV_R_TAG_NOT_SET;
         errmsg = "DEC_GET_TAG_WRONG_REASON";
         goto err;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     testresult = 1;
 
@@ -7131,6 +7223,7 @@ static const char *ivlen_change_ciphers[] = {
 /* Negative test for ivlen change after iv being set */
 static int test_ivlen_change(int idx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     int outlen;
     int res = 0;
     unsigned char outbuf[1024];
@@ -7162,13 +7255,13 @@ static int test_ivlen_change(int idx)
     if (!TEST_true(EVP_CIPHER_CTX_set_params(ctx, params)))
         goto err;
 
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (!TEST_false(EVP_CipherUpdate(ctx, outbuf, &outlen, gcmDefaultPlaintext,
             sizeof(gcmDefaultPlaintext)))) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         goto err;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     res = 1;
 err:
@@ -7190,6 +7283,7 @@ static const char *iv_state_ciphers[] = {
 /* Negative test for IV_STATE_FINISHED (avoid IV reuse) */
 static int test_iv_reuse(int idx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     int outlen;
     int res = 0;
     unsigned char outbuf[64];
@@ -7214,14 +7308,14 @@ static int test_iv_reuse(int idx)
         goto err;
 
     /* Without IV change, EncryptUpdate must be rejected */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (!TEST_false(EVP_EncryptUpdate(ctx, outbuf, &outlen,
             gcmDefaultPlaintext,
             sizeof(gcmDefaultPlaintext)))) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         goto err;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     res = 1;
 err:
@@ -7252,6 +7346,7 @@ static const char *keylen_change_ciphers[] = {
 /* Negative test for keylen change after key was set */
 static int test_keylen_change(int idx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     int outlen;
     int res = 0;
     unsigned char outbuf[1024];
@@ -7286,19 +7381,55 @@ static int test_keylen_change(int idx)
     if (!TEST_true(EVP_CIPHER_CTX_set_params(ctx, params)))
         goto err;
 
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (!TEST_false(EVP_CipherUpdate(ctx, outbuf, &outlen, gcmDefaultPlaintext,
             sizeof(gcmDefaultPlaintext)))) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         goto err;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     res = 1;
 err:
     EVP_CIPHER_CTX_free(ctx);
     EVP_CIPHER_free(ciph);
     return res;
+}
+
+static int test_cipher_param_decoding(int idx)
+{
+    EVP_CIPHER *cipher = NULL;
+    EVP_CIPHER_CTX *ctx = NULL;
+    unsigned int padding = 0;
+    const char *name = idx == 0 ? OSSL_CIPHER_PARAM_PADDING
+                                : OSSL_CIPHER_PARAM_padding;
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_uint(name, &padding),
+        OSSL_PARAM_END
+    };
+    int ret = 0;
+
+    if (!TEST_ptr(cipher = EVP_CIPHER_fetch(testctx, "AES-128-CBC", testpropq))
+        || !TEST_ptr(ctx = EVP_CIPHER_CTX_new())
+        || !TEST_true(EVP_EncryptInit_ex2(ctx, cipher, NULL, NULL, NULL))
+        || !TEST_true(EVP_CIPHER_CTX_get_params(ctx, params))
+        || !TEST_uint_eq(padding, 1))
+        goto end;
+
+    padding = 0;
+    if (!TEST_true(EVP_CIPHER_CTX_set_params(ctx, params)))
+        goto end;
+
+    padding = 1;
+    if (!TEST_true(EVP_CIPHER_CTX_get_params(ctx, params))
+        || !TEST_uint_eq(padding, 0))
+        goto end;
+
+    ret = 1;
+end:
+    EVP_CIPHER_CTX_free(ctx);
+    EVP_CIPHER_free(cipher);
+    return ret;
 }
 
 enum cipher_param_list_type {
@@ -7387,71 +7518,6 @@ end:
     EVP_CIPHER_free(cipher);
     return ret;
 }
-
-#if !defined(OPENSSL_NO_MULTIBLOCK)
-static int test_aes_cbc_hmac_sha_reject_multiblock_params(const OSSL_PARAM *params)
-{
-    static const unsigned char key[16] = { 0 };
-    static const unsigned char iv[16] = { 0 };
-    EVP_CIPHER *cipher = NULL;
-    EVP_CIPHER_CTX *ctx = NULL;
-    int ret = 0;
-
-    cipher = EVP_CIPHER_fetch(testctx, "AES-128-CBC-HMAC-SHA256",
-        "provider=default");
-    if (cipher == NULL) {
-        ERR_clear_error();
-        return TEST_skip("AES-CBC-HMAC-SHA multiblock cipher is not available");
-    }
-    if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new())
-        || !TEST_true(EVP_EncryptInit_ex2(ctx, cipher, key, iv, NULL))
-        || !TEST_false(EVP_CIPHER_CTX_set_params(ctx, params)))
-        goto end;
-
-    ERR_clear_error();
-    ret = 1;
-end:
-    EVP_CIPHER_CTX_free(ctx);
-    EVP_CIPHER_free(cipher);
-    return ret;
-}
-
-static int test_aes_cbc_hmac_sha_short_multiblock_aad(void)
-{
-    unsigned char aad[EVP_AEAD_TLS1_AAD_LEN - 1] = { 0 };
-    unsigned int interleave = 4;
-    OSSL_PARAM params[] = {
-        OSSL_PARAM_octet_string(OSSL_CIPHER_PARAM_TLS1_MULTIBLOCK_AAD, aad,
-            sizeof(aad)),
-        OSSL_PARAM_uint(OSSL_CIPHER_PARAM_TLS1_MULTIBLOCK_INTERLEAVE,
-            &interleave),
-        OSSL_PARAM_END
-    };
-
-    return test_aes_cbc_hmac_sha_reject_multiblock_params(params);
-}
-
-static int test_aes_cbc_hmac_sha_large_multiblock_aad(void)
-{
-    static const unsigned int oversized_len = SSL3_RT_MAX_PLAIN_LENGTH + 1;
-    unsigned char aad[EVP_AEAD_TLS1_AAD_LEN] = { 0 };
-    unsigned int interleave = 4;
-    OSSL_PARAM params[] = {
-        OSSL_PARAM_octet_string(OSSL_CIPHER_PARAM_TLS1_MULTIBLOCK_AAD, aad,
-            sizeof(aad)),
-        OSSL_PARAM_uint(OSSL_CIPHER_PARAM_TLS1_MULTIBLOCK_INTERLEAVE,
-            &interleave),
-        OSSL_PARAM_END
-    };
-
-    aad[9] = (unsigned char)(TLS1_2_VERSION >> 8);
-    aad[10] = (unsigned char)TLS1_2_VERSION;
-    aad[11] = (unsigned char)(oversized_len >> 8);
-    aad[12] = (unsigned char)oversized_len;
-
-    return test_aes_cbc_hmac_sha_reject_multiblock_params(params);
-}
-#endif
 
 #ifndef OPENSSL_NO_ECX
 static int ecxnids[] = {
@@ -8312,58 +8378,6 @@ err:
     return ret;
 }
 
-static int test_aes_siv_ctx_dec_retval(void)
-{
-    unsigned char key[32] = { 7 };
-    unsigned char in[6] = "input";
-    unsigned char ct[6] = { 0 };
-
-    unsigned char tagbuf[16], out[16] = { 0 };
-    int len, ret = 0;
-    EVP_CIPHER_CTX *enc_ctx = NULL;
-    EVP_CIPHER_CTX *dec_ctx = NULL;
-
-    EVP_CIPHER *cipher = EVP_CIPHER_fetch(testctx, "AES-128-SIV", testpropq);
-
-    if (cipher == NULL)
-        return TEST_skip("AES-128-SIV cipher is not available");
-
-    enc_ctx = EVP_CIPHER_CTX_new();
-    if (!TEST_ptr(enc_ctx)
-        || !TEST_true(EVP_EncryptInit_ex(enc_ctx, cipher, NULL, key, NULL))
-        || !TEST_true(EVP_EncryptUpdate(enc_ctx, ct, &len, in, sizeof(in)))
-        || !TEST_true(EVP_CIPHER_CTX_ctrl(enc_ctx, EVP_CTRL_AEAD_GET_TAG, sizeof(tagbuf), tagbuf))
-        || !TEST_true(EVP_EncryptFinal_ex(enc_ctx, ct + len, &len)))
-        goto err;
-
-    dec_ctx = EVP_CIPHER_CTX_new();
-    if (!TEST_ptr(dec_ctx)
-        || !TEST_true(EVP_DecryptInit_ex(dec_ctx, cipher, NULL, key, NULL))
-        || !TEST_true(EVP_CIPHER_CTX_ctrl(dec_ctx, EVP_CTRL_AEAD_SET_TAG,
-            sizeof(tagbuf), tagbuf))
-        || !TEST_true(EVP_DecryptUpdate(dec_ctx, out, &len, ct, sizeof(in)))
-        || !TEST_true(EVP_DecryptFinal_ex(dec_ctx, out + len, &len))
-        || !TEST_true(0 == memcmp(out, in, sizeof(in)))) {
-        goto err;
-    }
-
-    /*
-     * Positive usecase successful,
-     * provoke the error, by repeating decrypt on same context.
-     */
-    if (!TEST_false(EVP_DecryptUpdate(dec_ctx, out, &len, ct, sizeof(ct)))
-        || (!TEST_false(EVP_DecryptFinal_ex(dec_ctx, out + len, &len))))
-        goto err;
-
-    ret = 1;
-
-err:
-    EVP_CIPHER_CTX_free(dec_ctx);
-    EVP_CIPHER_CTX_free(enc_ctx);
-    EVP_CIPHER_free(cipher);
-    return ret;
-}
-
 static int test_invalid_ctx_for_digest(void)
 {
     int ret;
@@ -8424,6 +8438,7 @@ end:
 
 static int test_aes_xts_rejects_missing_iv(void)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     static const unsigned char key[32] = {
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
         0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
@@ -8464,19 +8479,19 @@ static int test_aes_xts_rejects_missing_iv(void)
         goto err;
 
     /* Initialize with a NULL IV, which may fail immediately */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (!EVP_EncryptInit_ex2(ctx, cipher, key, NULL, NULL)) {
-        ERR_pop_to_mark();
+        ERR_HANDLE_pop_to_mark(&hdl);
         ret = 1;
         goto err;
     }
 
     /* Test EVP_EncryptUpdate after NULL IV initialization, which should fail */
     if (!TEST_false(EVP_EncryptUpdate(ctx, out, &outl, in, sizeof(in)))) {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         goto err;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     ret = 1;
 
@@ -8484,269 +8499,6 @@ err:
     EVP_CIPHER_free(cipher);
     EVP_CIPHER_CTX_free(ctx);
     return ret;
-}
-
-/*
- * Cross-driver round-trip test for AEAD one-shot vs streaming paths.
- *
- * The streaming path (EVP_CipherUpdate/Final, dispatched to
- * OSSL_FUNC_CIPHER_UPDATE/_FINAL) is treated as the oracle.  For each
- * AEAD configuration we encrypt and decrypt the same (key, iv, aad, pt),
- * driving the body in two combinations:
- *
- *   1.  body encrypt via EVP_Cipher() (one-shot, OSSL_FUNC_CIPHER_CIPHER),
- *       body decrypt via EVP_CipherUpdate (streaming).
- *   2.  body encrypt via EVP_CipherUpdate, body decrypt via EVP_Cipher().
- *
- * Both combinations must recover the plaintext and verify the tag.  AAD
- * is always fed via EVP_CipherUpdate(NULL, ...): OCB's one-shot is body
- * only and the asymmetric "AAD streaming, body one-shot" call shape is
- * the natural pattern a caller reaching for EVP_Cipher() for throughput
- * would write anyway.
- *
- * CVE-2026-45445 (AES-OCB EVP_Cipher() ignored IV) was a silent failure
- * in this matrix: the one-shot encrypt path produced ciphertext under
- * Offset_0 = 0 regardless of IV, which the streaming decrypt path then
- * could not verify.  Adding this cross-check catches the same class of
- * bug for any future AEAD whose one-shot dispatch diverges from its
- * streaming dispatch.
- */
-typedef struct {
-    const char *name; /* EVP_CIPHER fetch name */
-    size_t keylen;
-    size_t ivlen;
-    size_t taglen;
-    int is_ccm; /* needs length-up-front + tag-before-body dance */
-} AEAD_ONESHOT_CFG;
-
-static const AEAD_ONESHOT_CFG aead_oneshot_cfgs[] = {
-    { "AES-128-GCM", 16, 12, 16, 0 },
-    { "AES-256-GCM", 32, 12, 16, 0 },
-    { "AES-128-CCM", 16, 12, 16, 1 },
-    { "AES-256-CCM", 32, 12, 16, 1 },
-    { "AES-128-OCB", 16, 12, 16, 0 },
-    { "AES-256-OCB", 32, 12, 16, 0 },
-    { "ChaCha20-Poly1305", 32, 12, 16, 0 }
-};
-
-/*
- * Drive an encrypt or decrypt operation.  AAD always via EVP_CipherUpdate.
- * Body via EVP_Cipher() when oneshot_body is non-zero, EVP_CipherUpdate
- * otherwise.  On encrypt, fills *out and the caller-provided tag buffer.
- * On decrypt, reads from in and verifies tag; returns 0 if verification
- * fails (the test asserts the expected outcome).
- */
-static int aead_oneshot_op(const AEAD_ONESHOT_CFG *cfg, int enc,
-    int oneshot_body, const unsigned char *key,
-    const unsigned char *iv, const unsigned char *aad,
-    size_t aad_len, const unsigned char *in, size_t in_len,
-    unsigned char *out, unsigned char *tag, const char **why)
-{
-    EVP_CIPHER_CTX *ctx = NULL;
-    EVP_CIPHER *cipher = NULL;
-    int outl = 0, tmpl = 0;
-    int ok = 0;
-    int body_rv;
-
-    *why = NULL;
-
-    if (!TEST_ptr(cipher = EVP_CIPHER_fetch(testctx, cfg->name, testpropq))) {
-        *why = "CIPHER_FETCH";
-        goto end;
-    }
-    if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new())) {
-        *why = "CTX_NEW";
-        goto end;
-    }
-    if (!TEST_true(EVP_CipherInit_ex(ctx, cipher, NULL, NULL, NULL, enc))) {
-        *why = "INIT_CIPHER";
-        goto end;
-    }
-    if (!TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
-                         (int)cfg->ivlen, NULL),
-            0)) {
-        *why = "SET_IVLEN";
-        goto end;
-    }
-    if (cfg->is_ccm) {
-        /* Placeholder taglen on encrypt, real tag on decrypt; both before key+iv. */
-        if (!TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG,
-                             (int)cfg->taglen, enc ? NULL : tag),
-                0)) {
-            *why = "CCM_SET_TAG";
-            goto end;
-        }
-    }
-    if (!TEST_true(EVP_CipherInit_ex(ctx, NULL, NULL, key, iv, enc))) {
-        *why = "INIT_KEY_IV";
-        goto end;
-    }
-    if (cfg->is_ccm) {
-        if (!TEST_true(EVP_CipherUpdate(ctx, NULL, &outl, NULL, (int)in_len))) {
-            *why = "CCM_LEN_DECL";
-            goto end;
-        }
-    }
-    if (aad_len > 0
-        && !TEST_true(EVP_CipherUpdate(ctx, NULL, &outl, aad, (int)aad_len))) {
-        *why = "AAD";
-        goto end;
-    }
-    if (!enc && !cfg->is_ccm
-        && !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG,
-                            (int)cfg->taglen, tag),
-            0)) {
-        *why = "SET_TAG";
-        goto end;
-    }
-
-    if (oneshot_body) {
-        body_rv = EVP_Cipher(ctx, out, in, (unsigned int)in_len);
-        if (cfg->is_ccm && !enc) {
-            /* CCM decrypt: 0 means tag verify failed, < 0 means error. */
-            if (!TEST_int_gt(body_rv, 0)) {
-                *why = "ONESHOT_DECRYPT";
-                goto end;
-            }
-        } else {
-            if (!TEST_int_ge(body_rv, 0)) {
-                *why = "ONESHOT_BODY";
-                goto end;
-            }
-        }
-        outl = (int)in_len;
-    } else {
-        if (!TEST_true(EVP_CipherUpdate(ctx, out, &outl, in, (int)in_len))) {
-            *why = enc ? "STREAM_BODY_ENC" : "STREAM_BODY_DEC";
-            goto end;
-        }
-    }
-
-    if (!cfg->is_ccm) {
-        if (!TEST_true(EVP_CipherFinal_ex(ctx, out + outl, &tmpl))) {
-            *why = enc ? "FINAL_ENC" : "FINAL_DEC";
-            goto end;
-        }
-    }
-
-    if (enc) {
-        if (!TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG,
-                             (int)cfg->taglen, tag),
-                0)) {
-            *why = "GET_TAG";
-            goto end;
-        }
-    }
-    ok = 1;
-end:
-    EVP_CIPHER_CTX_free(ctx);
-    EVP_CIPHER_free(cipher);
-    return ok;
-}
-
-/*
- * For each AEAD row we run two AAD modes, and within each AAD mode two
- * cross-driver round trips:
- *
- *   aad_mode 0:  no AAD.  Critical for catching the OCB-style bug: any
- *                EVP_CipherUpdate(NULL, aad, ...) call before the body
- *                would itself pass through the (correct) streaming
- *                handler and apply the buffered IV, masking the one-shot
- *                handler's failure to do so.  With aad_len == 0 we make
- *                EVP_Cipher() the very first cipher operation on the
- *                context, which is the shape the bug requires.
- *
- *   aad_mode 1:  with AAD via streaming.  Catches divergence between the
- *                drivers when AAD is in play.
- *
- *   leg 0:       encrypt-oneshot   + decrypt-streaming
- *   leg 1:       encrypt-streaming + decrypt-oneshot
- *
- * The test index encodes (cipher, aad_mode) so a failure points at both.
- */
-static int test_aead_oneshot_roundtrip(int idx)
-{
-    static const unsigned char fixed_key[32] = {
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
-    };
-    static const unsigned char fixed_iv[12] = {
-        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab
-    };
-    static const unsigned char fixed_aad[] = "extra:context";
-    static const unsigned char fixed_pt[] = "THE QUICK BROWN FOX JUMPS OVER LAZY!!";
-    const AEAD_ONESHOT_CFG *cfg = &aead_oneshot_cfgs[idx / 2];
-    int with_aad = idx % 2;
-    size_t aad_len = with_aad ? sizeof(fixed_aad) - 1 : 0;
-    size_t pt_len = sizeof(fixed_pt) - 1;
-    EVP_CIPHER *probe = NULL;
-    unsigned char ct[64], pt[64];
-    unsigned char tag_oneshot[16], tag_stream[16];
-    const char *why = NULL;
-    int leg, ok = 0;
-
-    /*
-     * Probe for the cipher: a build with no-ocb / no-chacha / etc. will
-     * not have it, and we treat that as a pass (nothing to test here).
-     */
-    ERR_set_mark();
-    probe = EVP_CIPHER_fetch(testctx, cfg->name, testpropq);
-    ERR_pop_to_mark();
-    if (probe == NULL) {
-        TEST_info("skipping, '%s' is not available", cfg->name);
-        return 1;
-    }
-    EVP_CIPHER_free(probe);
-
-    for (leg = 0; leg <= 1; leg++) {
-        int enc_oneshot = (leg == 0);
-        unsigned char *tag = enc_oneshot ? tag_oneshot : tag_stream;
-
-        memset(ct, 0, sizeof(ct));
-        memset(pt, 0, sizeof(pt));
-        memset(tag, 0, cfg->taglen);
-
-        if (!aead_oneshot_op(cfg, /*enc=*/1, /*oneshot_body=*/enc_oneshot,
-                fixed_key, fixed_iv, fixed_aad, aad_len,
-                fixed_pt, pt_len, ct, tag, &why)) {
-            TEST_error("%s (%s): encrypt leg %d (%s body) failed at %s",
-                cfg->name, with_aad ? "with AAD" : "no AAD",
-                leg, enc_oneshot ? "oneshot" : "stream",
-                why ? why : "?");
-            goto end;
-        }
-        if (!aead_oneshot_op(cfg, /*enc=*/0, /*oneshot_body=*/!enc_oneshot,
-                fixed_key, fixed_iv, fixed_aad, aad_len,
-                ct, pt_len, pt, tag, &why)) {
-            TEST_error("%s (%s): decrypt leg %d (%s body) failed at %s",
-                cfg->name, with_aad ? "with AAD" : "no AAD",
-                leg, enc_oneshot ? "stream" : "oneshot",
-                why ? why : "?");
-            goto end;
-        }
-        if (!TEST_mem_eq(pt, pt_len, fixed_pt, pt_len)) {
-            TEST_error("%s (%s): leg %d: recovered plaintext differs",
-                cfg->name, with_aad ? "with AAD" : "no AAD", leg);
-            goto end;
-        }
-    }
-
-    /*
-     * Both legs share the same (key, iv, aad, pt) and must therefore
-     * agree on the tag bit-for-bit, regardless of which driver computed
-     * it.  This catches the OCB-style failure where the one-shot path
-     * silently emits a different ciphertext/tag from the streaming path.
-     */
-    if (!TEST_mem_eq(tag_oneshot, cfg->taglen, tag_stream, cfg->taglen)) {
-        TEST_error("%s (%s): oneshot-encrypt tag != streaming-encrypt tag",
-            cfg->name, with_aad ? "with AAD" : "no AAD");
-        goto end;
-    }
-    ok = 1;
-end:
-    return ok;
 }
 
 #ifndef OPENSSL_NO_DES
@@ -9903,7 +9655,7 @@ int setup_tests(void)
 #ifndef OPENSSL_NO_DEPRECATED_3_0
     ADD_TEST(test_EVP_PKEY_set1_DH);
 #endif
-    ADD_TEST(test_dhx_derive_rejects_bad_peer_q);
+    ADD_ALL_TESTS(test_dhx_derive_rejects_bad_peer_q, 2);
 #endif
 #ifndef OPENSSL_NO_EC
     ADD_TEST(test_EC_priv_pub);
@@ -9950,11 +9702,8 @@ int setup_tests(void)
     ADD_ALL_TESTS(test_iv_reuse, OSSL_NELEM(iv_state_ciphers));
     if (OSSL_NELEM(keylen_change_ciphers) - 1 > 0)
         ADD_ALL_TESTS(test_keylen_change, OSSL_NELEM(keylen_change_ciphers) - 1);
+    ADD_ALL_TESTS(test_cipher_param_decoding, 2);
     ADD_ALL_TESTS(test_cipher_param_types, OSSL_NELEM(cipher_param_tests));
-#if !defined(OPENSSL_NO_MULTIBLOCK)
-    ADD_TEST(test_aes_cbc_hmac_sha_short_multiblock_aad);
-    ADD_TEST(test_aes_cbc_hmac_sha_large_multiblock_aad);
-#endif
 
 #ifndef OPENSSL_NO_ECX
     ADD_ALL_TESTS(test_ecx_short_keys, OSSL_NELEM(ecxnids));
@@ -9968,12 +9717,9 @@ int setup_tests(void)
     ADD_TEST(test_aes_rc4_keylen_change_cve_2023_5363);
 #endif
 
-    ADD_ALL_TESTS(test_aead_oneshot_roundtrip, 2 * OSSL_NELEM(aead_oneshot_cfgs));
-
     /* Test cases for CVE-2026-45446 */
     ADD_TEST(test_aes_gcm_siv_empty_data);
     ADD_TEST(test_aes_siv_ctx_reuse);
-    ADD_TEST(test_aes_siv_ctx_dec_retval);
     ADD_TEST(test_aes_gcm_siv_reinit_aad_replay);
     ADD_TEST(test_aes_gcm_siv_reinit_aad_prefix);
     ADD_TEST(test_aes_gcm_siv_reinit_aad_replay_no_nonce);

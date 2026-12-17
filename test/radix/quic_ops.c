@@ -6,6 +6,11 @@
  * in the file LICENSE in the source distribution or at
  * https://www.openssl.org/source/license.html
  */
+
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "internal/sockets.h"
 #include "internal/statem.h"
 #include <openssl/rand.h>
@@ -450,7 +455,9 @@ err:
 
 DEF_FUNC(hf_pop_err)
 {
-    ERR_pop();
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
+
+    ERR_HANDLE_pop(&hdl);
 
     return 1;
 }
@@ -1992,6 +1999,11 @@ err:
         OP_PUSH_U64(0),    \
         OP_FUNC(hf_new_ssl))
 
+#define OP_NEW_SSL_C_TA(name) \
+    (OP_PUSH_PZ(#name),       \
+        OP_PUSH_U64(4),       \
+        OP_FUNC(hf_new_ssl))
+
 #define OP_NEW_SSL_L(name) \
     (OP_PUSH_PZ(#name),    \
         OP_PUSH_U64(1),    \
@@ -2037,6 +2049,14 @@ err:
 #define OP_SIMPLE_PAIR_CONN_ND() \
     (OP_SIMPLE_PAIR_CONN(),      \
         OP_SET_DEFAULT_STREAM_MODE(C, SSL_DEFAULT_STREAM_MODE_NONE))
+
+/* Thread-assisted client and listener linked by an in-memory dgram pair. */
+#define OP_SIMPLE_PAIR_CONN_TA()  \
+    (OP_NEW_SSL_L_MEM(L),         \
+        OP_NEW_SSL_C_TA_MEM(C),   \
+        OP_LINK_DGRAM_PAIR(C, L), \
+        OP_LISTEN(L),             \
+        OP_CONNECT_WAIT(C))
 
 #define OP_NEW_STREAM(conn_name, stream_name, flags) \
     (OP_SELECT_SSL(0, conn_name),                    \
